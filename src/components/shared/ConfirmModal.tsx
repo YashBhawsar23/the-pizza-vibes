@@ -20,8 +20,7 @@ interface ConfirmModalProps {
   onConfirm: (inputValue: string) => void;
 }
 
-export function ConfirmModal({
-  open,
+function ConfirmModalDialog({
   title,
   description,
   confirmLabel = "Confirm",
@@ -34,11 +33,9 @@ export function ConfirmModal({
   busy = false,
   onCancel,
   onConfirm,
-}: ConfirmModalProps) {
+}: Omit<ConfirmModalProps, "open">) {
   const [inputValue, setInputValue] = useState(initialInputValue);
   const [validationError, setValidationError] = useState<string | null>(null);
-
-  if (!open) return null;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,7 +50,7 @@ export function ConfirmModal({
 
   return (
     <div
-      className="fixed inset-0 z-[70] bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-[70] bg-black/55 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -125,4 +122,12 @@ export function ConfirmModal({
       </form>
     </div>
   );
+}
+
+/**
+ * Confirmation modal whose internal form state remounts cleanly on each open.
+ */
+export function ConfirmModal({ open, ...props }: ConfirmModalProps) {
+  if (!open) return null;
+  return <ConfirmModalDialog {...props} />;
 }

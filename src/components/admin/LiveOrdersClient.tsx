@@ -58,14 +58,25 @@ const COLUMNS: Array<{
   },
 ];
 
+let sharedAudioCtx: AudioContext | null = null;
+
+function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+    sharedAudioCtx = new AudioCtx();
+  }
+  return sharedAudioCtx;
+}
+
 function playNotificationChime(): boolean {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioCtx) return false;
-    const ctx = new AudioCtx();
+    const ctx = getSharedAudioContext();
+    if (!ctx) return false;
     if (ctx.state === "suspended") {
       void ctx.resume();
     }
@@ -78,6 +89,10 @@ function playNotificationChime(): boolean {
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
     osc.connect(gain);
     gain.connect(ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
     osc.start();
     osc.stop(ctx.currentTime + 0.45);
     return ctx.state === "running";
@@ -615,22 +630,28 @@ export function LiveOrdersClient({
         </div>
       </div>
 
-      {/* Prominent New Order Alert Banner */}
+      {/* Floating New Order Alert Toast (zero layout shift on the Kanban board) */}
       {newOrderBanner && (
-        <div className="bg-[#d9431a] text-white rounded-2xl px-4 py-3 flex items-center justify-between gap-3 shadow-md animate-pulse">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:bottom-5 sm:max-w-md z-40 bg-[#d9431a] text-white rounded-2xl px-4 py-3 flex items-center justify-between gap-3 shadow-xl border border-white/20"
+        >
           <div className="flex items-center gap-2.5 font-bold text-sm">
-            <Bell className="h-5 w-5" />
-            <span>{newOrderBanner}</span>
-            {audioBlockedWarning && (
-              <span className="text-xs font-normal bg-white/20 px-2 py-0.5 rounded-full">
-                Browser blocked audio — click Sound Alerts to enable
-              </span>
-            )}
+            <Bell className="h-5 w-5 shrink-0" />
+            <div>
+              <span>{newOrderBanner}</span>
+              {audioBlockedWarning && (
+                <span className="block text-[11px] font-normal bg-white/20 px-2 py-0.5 rounded-full mt-1">
+                  Browser blocked audio — click Sound Alerts to enable
+                </span>
+              )}
+            </div>
           </div>
           <button
             type="button"
             onClick={() => setNewOrderBanner(null)}
-            className="p-1 rounded-lg hover:bg-white/20"
+            className="p-1 rounded-lg hover:bg-white/20 shrink-0"
             aria-label="Dismiss new order alert"
           >
             <X className="h-4 w-4" />

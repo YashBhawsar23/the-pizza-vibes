@@ -21,6 +21,7 @@ interface Props {
 }
 
 interface EditableOption {
+  clientKey: string;
   id?: string;
   name: string;
   priceDeltaRupees: string;
@@ -29,6 +30,7 @@ interface EditableOption {
 }
 
 interface EditableGroup {
+  clientKey: string;
   id?: string;
   name: string;
   selection_type: "SINGLE" | "MULTIPLE";
@@ -37,10 +39,17 @@ interface EditableGroup {
 }
 
 interface EditableAddon {
+  clientKey: string;
   id?: string;
   name: string;
   priceRupees: string;
   is_available: boolean;
+}
+
+let draftKeySeq = 0;
+function nextDraftKey(prefix: string): string {
+  draftKeySeq += 1;
+  return `${prefix}-${draftKeySeq}`;
 }
 
 export function MenuManagerClient({
@@ -121,11 +130,13 @@ export function MenuManagerClient({
     setIsNew(prod.is_new);
     setGroups(
       (prod.customization_groups ?? []).map((g) => ({
+        clientKey: g.id || nextDraftKey("grp"),
         id: g.id,
         name: g.name,
         selection_type: g.selection_type,
         is_required: g.is_required,
         options: g.options.map((o) => ({
+          clientKey: o.id || nextDraftKey("opt"),
           id: o.id,
           name: o.name,
           priceDeltaRupees: (o.price_delta_paise / 100).toFixed(2),
@@ -136,6 +147,7 @@ export function MenuManagerClient({
     );
     setAddons(
       (prod.addons ?? []).map((a) => ({
+        clientKey: a.id || nextDraftKey("addon"),
         id: a.id,
         name: a.name,
         priceRupees: (a.price_paise / 100).toFixed(2),
@@ -351,6 +363,8 @@ export function MenuManagerClient({
                         <img
                           src={prod.image_url}
                           alt={prod.name}
+                          loading="lazy"
+                          decoding="async"
                           className="h-full w-full object-cover"
                         />
                       )}
@@ -628,11 +642,13 @@ export function MenuManagerClient({
                       setGroups((prev) => [
                         ...prev,
                         {
+                          clientKey: nextDraftKey("grp"),
                           name: "Size",
                           selection_type: "SINGLE",
                           is_required: true,
                           options: [
                             {
+                              clientKey: nextDraftKey("opt"),
                               name: "Regular",
                               priceDeltaRupees: "0",
                               is_default: true,
@@ -648,18 +664,23 @@ export function MenuManagerClient({
                   </button>
                 </div>
 
-                {groups.map((grp, gi) => (
+                {groups.map((grp) => (
                   <div
-                    key={gi}
+                    key={grp.clientKey}
                     className="p-3.5 rounded-2xl border border-[#e8ded1] bg-[#fffbf5] space-y-2.5"
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       <input
                         value={grp.name}
                         onChange={(e) => {
-                          const next = [...groups];
-                          next[gi].name = e.target.value;
-                          setGroups(next);
+                          const value = e.target.value;
+                          setGroups((prev) =>
+                            prev.map((g) =>
+                              g.clientKey === grp.clientKey
+                                ? { ...g, name: value }
+                                : g
+                            )
+                          );
                         }}
                         placeholder="Group name (e.g. Size)"
                         className="flex-1 rounded-lg border border-[#e8ded1] px-2.5 py-1.5 text-xs bg-white"
@@ -667,11 +688,14 @@ export function MenuManagerClient({
                       <select
                         value={grp.selection_type}
                         onChange={(e) => {
-                          const next = [...groups];
-                          next[gi].selection_type = e.target.value as
-                            | "SINGLE"
-                            | "MULTIPLE";
-                          setGroups(next);
+                          const value = e.target.value as "SINGLE" | "MULTIPLE";
+                          setGroups((prev) =>
+                            prev.map((g) =>
+                              g.clientKey === grp.clientKey
+                                ? { ...g, selection_type: value }
+                                : g
+                            )
+                          );
                         }}
                         className="rounded-lg border border-[#e8ded1] px-2 py-1.5 text-xs bg-white"
                       >
@@ -683,9 +707,14 @@ export function MenuManagerClient({
                           type="checkbox"
                           checked={grp.is_required}
                           onChange={(e) => {
-                            const next = [...groups];
-                            next[gi].is_required = e.target.checked;
-                            setGroups(next);
+                            const checked = e.target.checked;
+                            setGroups((prev) =>
+                              prev.map((g) =>
+                                g.clientKey === grp.clientKey
+                                  ? { ...g, is_required: checked }
+                                  : g
+                              )
+                            );
                           }}
                         />
                         Required
@@ -693,7 +722,9 @@ export function MenuManagerClient({
                       <button
                         type="button"
                         onClick={() =>
-                          setGroups((prev) => prev.filter((_, i) => i !== gi))
+                          setGroups((prev) =>
+                            prev.filter((g) => g.clientKey !== grp.clientKey)
+                          )
                         }
                         className="text-xs text-red-600 font-semibold"
                       >
@@ -702,14 +733,29 @@ export function MenuManagerClient({
                     </div>
 
                     <div className="space-y-1.5 pl-2">
-                      {grp.options.map((opt, oi) => (
-                        <div key={oi} className="flex items-center gap-2">
+                      {grp.options.map((opt) => (
+                        <div
+                          key={opt.clientKey}
+                          className="flex items-center gap-2"
+                        >
                           <input
                             value={opt.name}
                             onChange={(e) => {
-                              const next = [...groups];
-                              next[gi].options[oi].name = e.target.value;
-                              setGroups(next);
+                              const value = e.target.value;
+                              setGroups((prev) =>
+                                prev.map((g) =>
+                                  g.clientKey === grp.clientKey
+                                    ? {
+                                        ...g,
+                                        options: g.options.map((o) =>
+                                          o.clientKey === opt.clientKey
+                                            ? { ...o, name: value }
+                                            : o
+                                        ),
+                                      }
+                                    : g
+                                )
+                              );
                             }}
                             placeholder="Option name"
                             className="flex-1 rounded-lg border border-[#e8ded1] px-2.5 py-1 text-xs bg-white"
@@ -719,10 +765,21 @@ export function MenuManagerClient({
                             step="0.01"
                             value={opt.priceDeltaRupees}
                             onChange={(e) => {
-                              const next = [...groups];
-                              next[gi].options[oi].priceDeltaRupees =
-                                e.target.value;
-                              setGroups(next);
+                              const value = e.target.value;
+                              setGroups((prev) =>
+                                prev.map((g) =>
+                                  g.clientKey === grp.clientKey
+                                    ? {
+                                        ...g,
+                                        options: g.options.map((o) =>
+                                          o.clientKey === opt.clientKey
+                                            ? { ...o, priceDeltaRupees: value }
+                                            : o
+                                        ),
+                                      }
+                                    : g
+                                )
+                              );
                             }}
                             placeholder="+₹"
                             className="w-24 rounded-lg border border-[#e8ded1] px-2 py-1 text-xs font-mono bg-white"
@@ -732,23 +789,41 @@ export function MenuManagerClient({
                               type="checkbox"
                               checked={opt.is_default}
                               onChange={(e) => {
-                                const next = [...groups];
-                                next[gi].options[oi].is_default =
-                                  e.target.checked;
-                                setGroups(next);
+                                const checked = e.target.checked;
+                                setGroups((prev) =>
+                                  prev.map((g) =>
+                                    g.clientKey === grp.clientKey
+                                      ? {
+                                          ...g,
+                                          options: g.options.map((o) =>
+                                            o.clientKey === opt.clientKey
+                                              ? { ...o, is_default: checked }
+                                              : o
+                                          ),
+                                        }
+                                      : g
+                                  )
+                                );
                               }}
                             />
                             Default
                           </label>
                           <button
                             type="button"
-                            onClick={() => {
-                              const next = [...groups];
-                              next[gi].options = next[gi].options.filter(
-                                (_, idx) => idx !== oi
-                              );
-                              setGroups(next);
-                            }}
+                            onClick={() =>
+                              setGroups((prev) =>
+                                prev.map((g) =>
+                                  g.clientKey === grp.clientKey
+                                    ? {
+                                        ...g,
+                                        options: g.options.filter(
+                                          (o) => o.clientKey !== opt.clientKey
+                                        ),
+                                      }
+                                    : g
+                                )
+                              )
+                            }
                             className="text-xs text-red-600"
                           >
                             ×
@@ -757,16 +832,27 @@ export function MenuManagerClient({
                       ))}
                       <button
                         type="button"
-                        onClick={() => {
-                          const next = [...groups];
-                          next[gi].options.push({
-                            name: "",
-                            priceDeltaRupees: "0",
-                            is_default: false,
-                            is_available: true,
-                          });
-                          setGroups(next);
-                        }}
+                        onClick={() =>
+                          setGroups((prev) =>
+                            prev.map((g) =>
+                              g.clientKey === grp.clientKey
+                                ? {
+                                    ...g,
+                                    options: [
+                                      ...g.options,
+                                      {
+                                        clientKey: nextDraftKey("opt"),
+                                        name: "",
+                                        priceDeltaRupees: "0",
+                                        is_default: false,
+                                        is_available: true,
+                                      },
+                                    ],
+                                  }
+                                : g
+                            )
+                          )
+                        }
                         className="text-[11px] font-bold text-[#d9431a]"
                       >
                         + Add Option
@@ -787,7 +873,12 @@ export function MenuManagerClient({
                     onClick={() =>
                       setAddons((prev) => [
                         ...prev,
-                        { name: "", priceRupees: "40", is_available: true },
+                        {
+                          clientKey: nextDraftKey("addon"),
+                          name: "",
+                          priceRupees: "40",
+                          is_available: true,
+                        },
                       ])
                     }
                     className="text-xs font-bold text-[#d9431a] hover:underline"
@@ -796,14 +887,19 @@ export function MenuManagerClient({
                   </button>
                 </div>
 
-                {addons.map((addon, ai) => (
-                  <div key={ai} className="flex items-center gap-2">
+                {addons.map((addon) => (
+                  <div key={addon.clientKey} className="flex items-center gap-2">
                     <input
                       value={addon.name}
                       onChange={(e) => {
-                        const next = [...addons];
-                        next[ai].name = e.target.value;
-                        setAddons(next);
+                        const value = e.target.value;
+                        setAddons((prev) =>
+                          prev.map((a) =>
+                            a.clientKey === addon.clientKey
+                              ? { ...a, name: value }
+                              : a
+                          )
+                        );
                       }}
                       placeholder="Topping / add-on name"
                       className="flex-1 rounded-lg border border-[#e8ded1] px-2.5 py-1.5 text-xs"
@@ -814,9 +910,14 @@ export function MenuManagerClient({
                       min="0"
                       value={addon.priceRupees}
                       onChange={(e) => {
-                        const next = [...addons];
-                        next[ai].priceRupees = e.target.value;
-                        setAddons(next);
+                        const value = e.target.value;
+                        setAddons((prev) =>
+                          prev.map((a) =>
+                            a.clientKey === addon.clientKey
+                              ? { ...a, priceRupees: value }
+                              : a
+                          )
+                        );
                       }}
                       placeholder="₹"
                       className="w-24 rounded-lg border border-[#e8ded1] px-2.5 py-1.5 text-xs font-mono"
@@ -824,7 +925,9 @@ export function MenuManagerClient({
                     <button
                       type="button"
                       onClick={() =>
-                        setAddons((prev) => prev.filter((_, i) => i !== ai))
+                        setAddons((prev) =>
+                          prev.filter((a) => a.clientKey !== addon.clientKey)
+                        )
                       }
                       className="text-xs text-red-600 font-semibold"
                     >

@@ -331,13 +331,13 @@ export function DashboardClient({
             <div className="space-y-3">
               <div className="h-48 flex items-end gap-2 pt-4 px-2 border-b border-[#e8ded1]">
                 {summary.dailySeries.map((day) => {
-                  const grossPct = Math.max(
-                    4,
-                    Math.round((day.grossSalesPaise / maxChartSales) * 100)
+                  const grossScale = Math.max(
+                    0.04,
+                    Math.min(1, day.grossSalesPaise / maxChartSales)
                   );
-                  const collPct = Math.max(
-                    2,
-                    Math.round((day.collectedPaise / maxChartSales) * 100)
+                  const collScale = Math.max(
+                    0.02,
+                    Math.min(1, day.collectedPaise / maxChartSales)
                   );
                   return (
                     <div
@@ -347,12 +347,12 @@ export function DashboardClient({
                     >
                       <div className="w-full max-w-[38px] flex items-end gap-1 h-full">
                         <div
-                          className="flex-1 bg-[#d9431a]/35 rounded-t-md transition-all"
-                          style={{ height: `${grossPct}%` }}
+                          className="flex-1 h-full bg-[#d9431a]/35 rounded-t-md origin-bottom transition-transform duration-200"
+                          style={{ transform: `scaleY(${grossScale})` }}
                         />
                         <div
-                          className="flex-1 bg-[#d9431a] rounded-t-md transition-all"
-                          style={{ height: `${collPct}%` }}
+                          className="flex-1 h-full bg-[#d9431a] rounded-t-md origin-bottom transition-transform duration-200"
+                          style={{ transform: `scaleY(${collScale})` }}
                         />
                       </div>
                     </div>
