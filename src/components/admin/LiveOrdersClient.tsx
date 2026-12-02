@@ -3,37 +3,19 @@
 import {
   Bell,
   BellOff,
-  Check,
-  ChefHat,
-  Clock,
-  CreditCard,
-  Eye,
-  FileDown,
-  MessageCircle,
   RefreshCw,
   Search,
-  Utensils,
   X,
-  XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  FoodTypeBadge,
-  OrderStatusBadge,
-  PaymentStatusBadge,
-} from "@/components/shared/badges";
+import { OrderCard } from "@/components/admin/OrderCard";
+import { OrderDetailsModal } from "@/components/admin/OrderDetailsModal";
 import { ConfirmModal } from "@/components/shared/ConfirmModal";
 import { createClient } from "@/lib/supabase/client";
-import {
-  cn,
-  formatBusinessTime,
-  formatINR,
-  getBusinessDateKey,
-  safeParseJson,
-} from "@/lib/utils";
-import { getElapsedMinutes } from "@/lib/utils";
-import { buildWhatsAppCustomerContactUrl } from "@/lib/whatsapp";
+import { cn, getBusinessDateKey, safeParseJson } from "@/lib/utils";
 import type { OrderStatus, OrderWithDetails } from "@/types/database";
+
+const COMPLETED_VISIBLE_CAP = 20;
 
 interface Props {
   initialOrders: OrderWithDetails[];
@@ -128,6 +110,7 @@ export function LiveOrdersClient({
   const [cancelTargetOrder, setCancelTargetOrder] =
     useState<OrderWithDetails | null>(null);
   const [showUnpaidUpi, setShowUnpaidUpi] = useState(true);
+  const [showAllCompleted, setShowAllCompleted] = useState(false);
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const knownIdsRef = useRef<Set<string>>(new Set(initialOrders.map((o) => o.id)));
@@ -478,229 +461,108 @@ export function LiveOrdersClient({
     showUnpaidUpi,
   ]);
 
-  const handleStatusChange = async (
-    orderId: string,
-    status: OrderStatus,
-    cancellationReason?: string
-  ) => {
-    setBusyOrderId(orderId);
-    setActionError(null);
-    try {
-      const res = await fetch(`/api/admin/orders/${orderId}/status`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status, cancellationReason }),
-      });
-      const data = await safeParseJson<{
-        error?: string;
-        order?: OrderWithDetails;
-      }>(res);
-      if (!res.ok || !data?.order) {
-        setActionError(data?.error || "Could not update order status.");
-        return;
-      }
-      applyLocalOrderUpdate(data.order);
-    } finally {
-      setBusyOrderId(null);
+  const columnBuckets = useMemo(() => {
+    const grouped: Record<OrderStatus, OrderWithDetails[]> = {
+      PLACED: [],
+      PREPARING: [],
+      READY: [],
+      COMPLETED: [],
+      CANCELLED: [],
+    };
+    for (const order of filteredOrders) {
+      grouped[order.order_status]?.push(order);
     }
-  };
 
-  const handleMarkCounterPaid = async (orderId: string) => {
-    setBusyOrderId(orderId);
-    setActionError(null);
-    try {
-      const res = await fetch(`/api/admin/orders/${orderId}/mark-paid`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          reason: "Counter payment collected by owner on Live Orders board",
-        }),
-      });
-      const data = await safeParseJson<{
-        error?: string;
-        order?: OrderWithDetails;
-      }>(res);
-      if (!res.ok || !data?.order) {
-        setActionError(data?.error || "Could not mark payment as paid.");
-        return;
+    const byPlacedAsc = (a: OrderWithDetails, b: OrderWithDetails) =>
+      new Date(a.placed_at).getTime() - new Date(b.placed_at).getTime();
+    const byPlacedDesc = (a: OrderWithDetails, b: OrderWithDetails) =>
+      new Date(b.placed_at).getTime() - new Date(a.placed_at).getTime();
+
+    return {
+      PLACED: grouped.PLACED.sort(byPlacedAsc),
+      PREPARING: grouped.PREPARING.sort(byPlacedAsc),
+      READY: grouped.READY.sort(byPlacedAsc),
+      // Completed sorted newest-first for convenience; active columns oldest-first!
+      COMPLETED: grouped.COMPLETED.sort(byPlacedDesc),
+      CANCELLED: grouped.CANCELLED.sort(byPlacedDesc),
+    };
+  }, [filteredOrders]);
+
+  const handleStatusChange = useCallback(
+    async (
+      orderId: string,
+      status: OrderStatus,
+      cancellationReason?: string
+    ) => {
+      setBusyOrderId(orderId);
+      setActionError(null);
+      try {
+        const res = await fetch(`/api/admin/orders/${orderId}/status`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status, cancellationReason }),
+        });
+        const data = await safeParseJson<{
+          error?: string;
+          order?: OrderWithDetails;
+        }>(res);
+        if (!res.ok || !data?.order) {
+          setActionError(data?.error || "Could not update order status.");
+          return;
+        }
+        applyLocalOrderUpdate(data.order);
+      } finally {
+        setBusyOrderId(null);
       }
-      recentPaymentMutationsRef.current.set(
-        data.order.id,
-        Date.now() + 4500
-      );
-      applyLocalOrderUpdate(data.order);
-    } finally {
-      setBusyOrderId(null);
-    }
-  };
+    },
+    [applyLocalOrderUpdate]
+  );
 
-  const renderOrderCard = (order: OrderWithDetails, nextStatus?: OrderStatus, nextLabel?: string) => {
-    const isBusy = busyOrderId === order.id;
-    const elapsed = getElapsedMinutes(order.placed_at);
-    const totalQty = order.items.reduce((s, it) => s + it.quantity, 0);
+  const handleMarkCounterPaid = useCallback(
+    async (orderId: string) => {
+      setBusyOrderId(orderId);
+      setActionError(null);
+      try {
+        const res = await fetch(`/api/admin/orders/${orderId}/mark-paid`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            reason: "Counter payment collected by owner on Live Orders board",
+          }),
+        });
+        const data = await safeParseJson<{
+          error?: string;
+          order?: OrderWithDetails;
+        }>(res);
+        if (!res.ok || !data?.order) {
+          setActionError(data?.error || "Could not mark payment as paid.");
+          return;
+        }
+        recentPaymentMutationsRef.current.set(
+          data.order.id,
+          Date.now() + 4500
+        );
+        applyLocalOrderUpdate(data.order);
+      } finally {
+        setBusyOrderId(null);
+      }
+    },
+    [applyLocalOrderUpdate]
+  );
 
-    return (
-      <div
-        key={order.id}
-        className="bg-white rounded-2xl border border-[#e8ded1] p-3.5 shadow-2xs space-y-3"
-      >
-        <div className="flex items-start justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="font-mono font-bold text-sm text-[#1c1917]">
-                {order.order_number}
-              </span>
-              <span className="px-2 py-0.5 rounded-md bg-[#1c1917] text-white text-[11px] font-bold">
-                {order.table_number_snapshot}
-              </span>
-            </div>
-            <p className="text-[11px] text-[#6b5e54] mt-1 flex items-center gap-1.5">
-              <span>{formatBusinessTime(order.placed_at, timezone)}</span>
-              {order.order_status !== "COMPLETED" &&
-                order.order_status !== "CANCELLED" && (
-                  <span className="inline-flex items-center gap-0.5 font-semibold text-[#d9431a]">
-                    <Clock className="h-3 w-3" /> {elapsed}m ago
-                  </span>
-                )}
-            </p>
-          </div>
-          <div className="text-right">
-            <span className="font-mono font-bold text-sm text-[#1c1917]">
-              {formatINR(order.total_paise)}
-            </span>
-            <p className="text-[11px] font-mono text-[#6b5e54]">
-              {order.customer_phone}
-            </p>
-          </div>
-        </div>
+  const handleAdvanceStatus = useCallback(
+    (orderId: string, status: OrderStatus) => {
+      void handleStatusChange(orderId, status);
+    },
+    [handleStatusChange]
+  );
 
-        {/* Payment Badges */}
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-stone-100 text-stone-800 border border-stone-200">
-              {order.payment_method}
-            </span>
-            <PaymentStatusBadge status={order.payment_status} />
-          </div>
-          <span className="text-[11px] font-semibold text-[#6b5e54]">
-            {totalQty} item{totalQty === 1 ? "" : "s"}
-          </span>
-        </div>
-
-        {order.payment_method === "UPI" &&
-          (order.payment_status === "PENDING" ||
-            order.payment_status === "FAILED") &&
-          order.order_status !== "CANCELLED" && (
-            <div className="rounded-xl bg-red-50 border border-red-200 px-2.5 py-1.5 text-[11px] font-bold text-red-800">
-              Awaiting UPI Payment — Verify before preparing
-            </div>
-          )}
-
-        {/* Items & Customizations */}
-        <div className="bg-[#fffbf5] rounded-xl p-2.5 border border-[#f5efe6] space-y-1.5 text-xs">
-          {order.items.map((item) => (
-            <div key={item.id}>
-              <div className="flex items-center gap-1.5 font-semibold text-[#1c1917]">
-                <FoodTypeBadge type={item.food_type_snapshot} />
-                <span>
-                  {item.quantity}× {item.product_name_snapshot}
-                </span>
-              </div>
-              {item.customizations.length > 0 && (
-                <p className="text-[11px] text-[#6b5e54] pl-5">
-                  {item.customizations
-                    .map((c) => c.option_name_snapshot)
-                    .join(", ")}
-                </p>
-              )}
-              {item.special_note && (
-                <p className="text-[11px] italic text-amber-800 pl-5">
-                  Note: {item.special_note}
-                </p>
-              )}
-            </div>
-          ))}
-          {order.special_instructions && (
-            <p className="text-[11px] text-[#d9431a] font-medium pt-1 border-t border-[#e8ded1]">
-              Instruction: {order.special_instructions}
-            </p>
-          )}
-        </div>
-
-        {/* Quick Actions */}
-        <div className="space-y-2 pt-1">
-          {nextStatus && nextLabel && (
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => void handleStatusChange(order.id, nextStatus)}
-              className="w-full py-2.5 px-3 rounded-xl bg-[#d9431a] hover:bg-[#b83612] disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition"
-            >
-              {nextStatus === "PREPARING" && <ChefHat className="h-4 w-4" />}
-              {nextStatus === "READY" && <Utensils className="h-4 w-4" />}
-              {nextStatus === "COMPLETED" && <Check className="h-4 w-4" />}
-              <span>{isBusy ? "Updating..." : nextLabel}</span>
-            </button>
-          )}
-
-          {order.payment_method === "COUNTER" &&
-            order.payment_status === "PENDING" &&
-            order.order_status !== "CANCELLED" && (
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => void handleMarkCounterPaid(order.id)}
-                className="w-full py-2 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition"
-              >
-                <CreditCard className="h-3.5 w-3.5" />
-                <span>Mark Counter Payment Paid</span>
-              </button>
-            )}
-
-          <div className="flex items-center justify-between gap-1.5 pt-1">
-            <button
-              type="button"
-              onClick={() => setSelectedOrder(order)}
-              className="flex-1 py-1.5 px-2 rounded-lg border border-[#e8ded1] text-[11px] font-semibold text-[#1c1917] hover:bg-[#f5efe6] flex items-center justify-center gap-1"
-            >
-              <Eye className="h-3 w-3" /> Details
-            </button>
-            <a
-              href={`/api/orders/${order.id}/bill/pdf`}
-              className="flex-1 py-1.5 px-2 rounded-lg border border-[#e8ded1] text-[11px] font-semibold text-[#1c1917] hover:bg-[#f5efe6] flex items-center justify-center gap-1"
-            >
-              <FileDown className="h-3 w-3" /> Bill PDF
-            </a>
-            <a
-              href={buildWhatsAppCustomerContactUrl(
-                order.customer_phone,
-                order.order_number,
-                order.table_number_snapshot
-              )}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="py-1.5 px-2 rounded-lg border border-emerald-300 bg-emerald-50 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 flex items-center justify-center"
-              title="Message customer on WhatsApp"
-            >
-              <MessageCircle className="h-3.5 w-3.5" />
-            </a>
-            {order.order_status !== "COMPLETED" &&
-              order.order_status !== "CANCELLED" && (
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => setCancelTargetOrder(order)}
-                  className="py-1.5 px-2 rounded-lg border border-red-200 bg-red-50 text-[11px] font-semibold text-red-700 hover:bg-red-100"
-                  title="Cancel Order"
-                >
-                  <XCircle className="h-3.5 w-3.5" />
-                </button>
-              )}
-          </div>
-        </div>
-      </div>
-    );
-  };
+  const handleMarkPaid = useCallback(
+    (orderId: string) => {
+      void handleMarkCounterPaid(orderId);
+    },
+    [handleMarkCounterPaid]
+  );
 
   return (
     <div className="space-y-5">
@@ -865,31 +727,34 @@ export function LiveOrdersClient({
       {/* Kanban Columns or Filtered List */}
       {statusFilter === "CANCELLED" ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredOrders.length === 0 ? (
+          {columnBuckets.CANCELLED.length === 0 ? (
             <p className="text-xs text-[#6b5e54]">No cancelled orders found.</p>
           ) : (
-            filteredOrders.map((o) => renderOrderCard(o))
+            columnBuckets.CANCELLED.map((ord) => (
+              <OrderCard
+                key={ord.id}
+                order={ord}
+                timezone={timezone}
+                isBusy={busyOrderId === ord.id}
+                onAdvanceStatus={handleAdvanceStatus}
+                onMarkPaid={handleMarkPaid}
+                onSelectOrder={setSelectedOrder}
+                onRequestCancel={setCancelTargetOrder}
+              />
+            ))
           )}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 items-start">
           {COLUMNS.map((col) => {
-            const colOrders = filteredOrders.filter(
-              (o) => o.order_status === col.status
-            );
-            // Completed sorted newest-first for convenience; active columns oldest-first!
-            const sorted =
-              col.status === "COMPLETED"
-                ? [...colOrders].sort(
-                    (a, b) =>
-                      new Date(b.placed_at).getTime() -
-                      new Date(a.placed_at).getTime()
-                  )
-                : [...colOrders].sort(
-                    (a, b) =>
-                      new Date(a.placed_at).getTime() -
-                      new Date(b.placed_at).getTime()
-                  );
+            const sorted = columnBuckets[col.status];
+            const isCompletedCol = col.status === "COMPLETED";
+            const visibleOrders =
+              isCompletedCol && !showAllCompleted
+                ? sorted.slice(0, COMPLETED_VISIBLE_CAP)
+                : sorted;
+            const hasHiddenCompleted =
+              isCompletedCol && sorted.length > COMPLETED_VISIBLE_CAP;
 
             return (
               <div
@@ -914,8 +779,30 @@ export function LiveOrdersClient({
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    {sorted.map((ord) =>
-                      renderOrderCard(ord, col.nextStatus, col.nextLabel)
+                    {visibleOrders.map((ord) => (
+                      <OrderCard
+                        key={ord.id}
+                        order={ord}
+                        timezone={timezone}
+                        isBusy={busyOrderId === ord.id}
+                        nextStatus={col.nextStatus}
+                        nextLabel={col.nextLabel}
+                        onAdvanceStatus={handleAdvanceStatus}
+                        onMarkPaid={handleMarkPaid}
+                        onSelectOrder={setSelectedOrder}
+                        onRequestCancel={setCancelTargetOrder}
+                      />
+                    ))}
+                    {hasHiddenCompleted && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllCompleted((v) => !v)}
+                        className="w-full py-2 rounded-xl border border-[#e8ded1] bg-white text-xs font-semibold text-[#6b5e54] hover:bg-[#fffbf5]"
+                      >
+                        {showAllCompleted
+                          ? `Show recent ${COMPLETED_VISIBLE_CAP}`
+                          : `Show all ${sorted.length} completed`}
+                      </button>
                     )}
                   </div>
                 )}
@@ -925,113 +812,11 @@ export function LiveOrdersClient({
         </div>
       )}
 
-      {/* Full Order Details Modal */}
-      {selectedOrder && (
-        <div
-          className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl max-h-[90vh] flex flex-col overflow-hidden">
-            <div className="p-5 border-b border-[#e8ded1] flex items-center justify-between bg-[#fffbf5]">
-              <div>
-                <h3 className="font-mono font-bold text-lg text-[#1c1917]">
-                  {selectedOrder.order_number} •{" "}
-                  {selectedOrder.table_number_snapshot}
-                </h3>
-                <p className="text-xs text-[#6b5e54]">
-                  Invoice: {selectedOrder.invoice_number} •{" "}
-                  {selectedOrder.customer_phone}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedOrder(null)}
-                className="p-2 rounded-full hover:bg-[#f5efe6]"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto space-y-4 text-sm">
-              <div className="flex items-center gap-2">
-                <OrderStatusBadge status={selectedOrder.order_status} />
-                <PaymentStatusBadge status={selectedOrder.payment_status} />
-                <span className="text-xs font-mono bg-[#f5efe6] px-2 py-0.5 rounded">
-                  {selectedOrder.payment_method}
-                </span>
-              </div>
-
-              <div className="divide-y divide-[#f5efe6] border border-[#e8ded1] rounded-2xl p-3">
-                {selectedOrder.items.map((it) => (
-                  <div key={it.id} className="py-2 flex justify-between gap-2">
-                    <div>
-                      <p className="font-semibold">
-                        {it.quantity}× {it.product_name_snapshot}
-                      </p>
-                      {it.customizations.length > 0 && (
-                        <p className="text-xs text-[#6b5e54]">
-                          {it.customizations
-                            .map((c) => c.option_name_snapshot)
-                            .join(", ")}
-                        </p>
-                      )}
-                    </div>
-                    <span className="font-mono font-semibold">
-                      {formatINR(it.line_total_paise)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              <div className="bg-[#f5efe6] rounded-2xl p-3.5 space-y-1 text-xs">
-                <div className="flex justify-between">
-                  <span>Subtotal</span>
-                  <span className="font-mono">
-                    {formatINR(selectedOrder.subtotal_paise)}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span>
-                    GST ({Number(selectedOrder.gst_percentage_snapshot)}%)
-                  </span>
-                  <span className="font-mono">
-                    {formatINR(selectedOrder.tax_paise)}
-                  </span>
-                </div>
-                <div className="flex justify-between font-bold text-sm pt-1 border-t border-[#e8ded1]">
-                  <span>Total</span>
-                  <span className="font-mono">
-                    {formatINR(selectedOrder.total_paise)}
-                  </span>
-                </div>
-              </div>
-
-              <div>
-                <h4 className="font-bold text-xs uppercase tracking-wider text-[#6b5e54] mb-2">
-                  Status Timeline
-                </h4>
-                <div className="space-y-1.5 text-xs">
-                  {selectedOrder.status_history.map((h) => (
-                    <div
-                      key={h.id}
-                      className="flex items-center justify-between bg-[#fffbf5] px-3 py-2 rounded-xl border border-[#f5efe6]"
-                    >
-                      <span className="font-semibold">
-                        {h.new_status}
-                        {h.note ? ` — ${h.note}` : ""}
-                      </span>
-                      <span className="font-mono text-[#6b5e54]">
-                        {formatBusinessTime(h.changed_at, timezone)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <OrderDetailsModal
+        order={selectedOrder}
+        timezone={timezone}
+        onClose={() => setSelectedOrder(null)}
+      />
 
       <ConfirmModal
         open={Boolean(cancelTargetOrder)}

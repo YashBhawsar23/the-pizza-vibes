@@ -1,7 +1,7 @@
 "use client";
 
 import { Download, RefreshCw } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { formatINR } from "@/lib/utils";
 import type { AnalyticsSummary } from "@/services/analytics-service";
 
@@ -57,9 +57,13 @@ export function ReportsClient({
     void loadRange(start, end);
   };
 
-  const leastPopular = [...summary.productPerformance]
-    .sort((a, b) => a.quantitySold - b.quantitySold)
-    .slice(0, 5);
+  const leastPopular = useMemo(
+    () =>
+      [...summary.productPerformance]
+        .sort((a, b) => a.quantitySold - b.quantitySold)
+        .slice(0, 5),
+    [summary.productPerformance]
+  );
 
   return (
     <div className="space-y-6">

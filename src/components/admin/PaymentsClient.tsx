@@ -90,6 +90,8 @@ export function PaymentsClient({
     });
   }, [payments, statusFilter, methodFilter, dateFilter, timezone]);
 
+  const recentAuditLogs = useMemo(() => auditLogs.slice(0, 20), [auditLogs]);
+
   const handleMarkCounterPaid = async (orderId: string) => {
     setBusyOrderId(orderId);
     setError(null);
@@ -255,11 +257,11 @@ export function PaymentsClient({
         <h2 className="font-bold text-base text-[#1c1917]">
           Recent Payment Audit Trail
         </h2>
-        {auditLogs.length === 0 ? (
+        {recentAuditLogs.length === 0 ? (
           <p className="text-xs text-[#6b5e54]">No audit entries yet.</p>
         ) : (
           <div className="divide-y divide-[#f5efe6] text-xs">
-            {auditLogs.slice(0, 20).map((log) => (
+            {recentAuditLogs.map((log) => (
               <div
                 key={log.id}
                 className="py-2.5 flex flex-wrap items-center justify-between gap-2"

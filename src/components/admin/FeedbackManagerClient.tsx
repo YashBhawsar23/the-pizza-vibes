@@ -45,11 +45,26 @@ export function FeedbackManagerClient({
     });
   }, [initialFeedback, ratingFilter, dateFilter, timezone]);
 
-  const count = filtered.length;
-  const avg = (fn: (r: FeedbackRow) => number) =>
-    count > 0
-      ? (filtered.reduce((s, r) => s + fn(r), 0) / count).toFixed(2)
-      : "—";
+  const { count, avgFood, avgService, avgOverall } = useMemo(() => {
+    const total = filtered.length;
+    if (total === 0) {
+      return { count: 0, avgFood: "—", avgService: "—", avgOverall: "—" };
+    }
+    let foodSum = 0;
+    let serviceSum = 0;
+    let overallSum = 0;
+    for (const row of filtered) {
+      foodSum += row.food_rating;
+      serviceSum += row.service_rating;
+      overallSum += row.overall_rating;
+    }
+    return {
+      count: total,
+      avgFood: (foodSum / total).toFixed(2),
+      avgService: (serviceSum / total).toFixed(2),
+      avgOverall: (overallSum / total).toFixed(2),
+    };
+  }, [filtered]);
 
   return (
     <div className="space-y-6">
@@ -66,15 +81,9 @@ export function FeedbackManagerClient({
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
         {[
           { label: "Submissions", val: String(count) },
-          { label: "Avg Food Rating", val: `${avg((r) => r.food_rating)} / 5` },
-          {
-            label: "Avg Service Rating",
-            val: `${avg((r) => r.service_rating)} / 5`,
-          },
-          {
-            label: "Avg Overall Rating",
-            val: `${avg((r) => r.overall_rating)} / 5`,
-          },
+          { label: "Avg Food Rating", val: `${avgFood} / 5` },
+          { label: "Avg Service Rating", val: `${avgService} / 5` },
+          { label: "Avg Overall Rating", val: `${avgOverall} / 5` },
         ].map((card) => (
           <div
             key={card.label}
