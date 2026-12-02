@@ -2,7 +2,7 @@
 
 import { Star } from "lucide-react";
 import { useMemo, useState } from "react";
-import { formatBusinessTime } from "@/lib/utils";
+import { formatBusinessTime, getBusinessDateKey } from "@/lib/utils";
 
 export interface FeedbackRow {
   id: string;
@@ -37,13 +37,9 @@ export function FeedbackManagerClient({
         return false;
       }
       if (dateFilter) {
-        const dk = new Intl.DateTimeFormat("en-CA", {
-          timeZone: timezone,
-          year: "numeric",
-          month: "2-digit",
-          day: "2-digit",
-        }).format(new Date(f.created_at));
-        if (dk !== dateFilter) return false;
+        if (getBusinessDateKey(f.created_at, timezone) !== dateFilter) {
+          return false;
+        }
       }
       return true;
     });

@@ -1,10 +1,9 @@
 import { LiveOrdersClient } from "@/components/admin/LiveOrdersClient";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import {
-  getOrderWithDetailsById,
   getRestaurantSettings,
+  hydrateOrdersList,
 } from "@/services/order-service";
-import type { OrderWithDetails } from "@/types/database";
 
 export const dynamic = "force-dynamic";
 
@@ -14,23 +13,16 @@ export default async function AdminOrdersPage() {
     getRestaurantSettings(supabase),
     supabase
       .from("orders")
-      .select("id")
-      .order("placed_at", { ascending: true })
-      .limit(120),
+      .select("*")
+      .order("placed_at", { ascending: false })
+      .limit(150),
     supabase
       .from("restaurant_tables")
       .select("table_number")
       .order("table_number", { ascending: true }),
   ]);
 
-  const orders = (
-    await Promise.all(
-      (ordersRes.data ?? []).map((r) =>
-        getOrderWithDetailsById(supabase, r.id)
-      )
-    )
-  ).filter((o): o is OrderWithDetails => o !== null);
-
+  const orders = await hydrateOrdersList(supabase, ordersRes.data ?? []);
   const tableNumbers = (tablesRes.data ?? []).map((t) => t.table_number);
 
   return (

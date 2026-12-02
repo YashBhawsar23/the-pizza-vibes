@@ -99,7 +99,8 @@ export function generateInvoicePdfBytes(
 
     doc.setFont("helvetica", "bold");
     doc.setFontSize(9.5);
-    doc.text(item.product_name_snapshot, 16, y);
+    const wrappedName = doc.splitTextToSize(item.product_name_snapshot, 96) as string[];
+    doc.text(wrappedName, 16, y);
     doc.setFont("helvetica", "normal");
     doc.text(String(item.quantity), 122, y, { align: "right" });
     doc.text(formatMoneyForPdf(item.unit_final_price_paise), 155, y, {
@@ -108,7 +109,7 @@ export function generateInvoicePdfBytes(
     doc.text(formatMoneyForPdf(item.line_total_paise), pageWidth - 16, y, {
       align: "right",
     });
-    y += 5;
+    y += Math.max(1, wrappedName.length) * 4.8;
 
     if (item.customizations.length > 0) {
       doc.setFontSize(8);

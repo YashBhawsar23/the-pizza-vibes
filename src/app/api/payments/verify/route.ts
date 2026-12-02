@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
+import {
+  checkDistributedRateLimit,
+  getClientIp,
+} from "@/lib/security/rate-limit";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { verifyPaymentSchema } from "@/lib/validations/schemas";
 import { OrderValidationError } from "@/services/order-pricing";
@@ -8,8 +11,14 @@ import { verifyAndCaptureUpiPayment } from "@/services/order-service";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
+  const supabase = createServiceRoleClient();
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`verify-payment:${ip}`, 30, 60_000);
+  const rl = await checkDistributedRateLimit(
+    supabase,
+    `verify-payment:${ip}`,
+    30,
+    60_000
+  );
   if (!rl.allowed) {
     return NextResponse.json({ error: "Rate limit exceeded." }, { status: 429 });
   }
@@ -24,7 +33,6 @@ export async function POST(request: Request) {
       );
     }
 
-    const supabase = createServiceRoleClient();
     const result = await verifyAndCaptureUpiPayment(supabase, parsed.data);
 
     return NextResponse.json(result);

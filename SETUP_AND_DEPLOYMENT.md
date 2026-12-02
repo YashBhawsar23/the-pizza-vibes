@@ -23,8 +23,9 @@
    In your Supabase project SQL Editor (or via Supabase CLI):
    1. Run `supabase/migrations/0001_initial_schema.sql`
    2. Run `supabase/migrations/0002_rls_and_realtime.sql`
-   3. (Optional for dev/demo) Run `supabase/seed.sql`
-   4. Before going live in production, run `supabase/remove_seed.sql` to delete demo menu categories/items and enter your real menu via `/admin/menu`.
+   3. Run `supabase/migrations/0003_security_tx_and_indexes.sql`
+   4. (Optional for dev/demo) Run `supabase/seed.sql`
+   5. Before going live in production, run `supabase/remove_seed.sql` to delete demo menu categories/items and enter your real menu via `/admin/menu`.
 
 4. **Start the dev server:**
    ```bash

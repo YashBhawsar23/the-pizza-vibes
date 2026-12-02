@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
+import {
+  checkDistributedRateLimit,
+  getClientIp,
+} from "@/lib/security/rate-limit";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { getMenuContextByTableCode } from "@/services/order-service";
 
@@ -9,8 +12,14 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ tableCode: string }> }
 ) {
+  const supabase = createServiceRoleClient();
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`table-menu:${ip}`, 60, 60_000);
+  const rl = await checkDistributedRateLimit(
+    supabase,
+    `table-menu:${ip}`,
+    60,
+    60_000
+  );
   if (!rl.allowed) {
     return NextResponse.json(
       { error: "Too many requests. Please wait a moment." },
@@ -20,7 +29,6 @@ export async function GET(
 
   try {
     const { tableCode } = await context.params;
-    const supabase = createServiceRoleClient();
     const data = await getMenuContextByTableCode(supabase, tableCode);
 
     if (!data.table) {

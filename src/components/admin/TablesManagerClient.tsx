@@ -19,8 +19,9 @@ import {
   OrderStatusBadge,
   PaymentStatusBadge,
 } from "@/components/shared/badges";
+import { ConfirmModal } from "@/components/shared/ConfirmModal";
 import { buildTableMenuUrl } from "@/lib/qr";
-import { cn, formatBusinessTime, formatINR } from "@/lib/utils";
+import { cn, formatBusinessTime, formatINR, safeParseJson } from "@/lib/utils";
 import type {
   OrderStatus,
   PaymentMethod,
@@ -68,6 +69,12 @@ export function TablesManagerClient({
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [qrSvgString, setQrSvgString] = useState<string>("");
   const [historyTable, setHistoryTable] = useState<HydratedTable | null>(null);
+  const [regenTarget, setRegenTarget] = useState<HydratedTable | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<HydratedTable | null>(null);
+  const [forceClosePrompt, setForceClosePrompt] = useState<{
+    table: HydratedTable;
+    message: string;
+  } | null>(null);
 
   const appOrigin =
     typeof window !== "undefined"
@@ -136,38 +143,50 @@ export function TablesManagerClient({
     }
   };
 
-  const handleRegenerateQr = async (table: HydratedTable) => {
-    if (
-      !window.confirm(
-        `Regenerate QR code for ${table.table_number}? The previous printed QR code will stop working immediately.`
-      )
-    ) {
-      return;
-    }
+  const confirmRegenerateQr = async (table: HydratedTable) => {
+    setError(null);
     const res = await fetch(`/api/admin/tables/${table.id}/regenerate-qr`, {
       method: "POST",
     });
-    if (res.ok) {
-      await reloadTables();
-      if (qrPreviewTable?.id === table.id) {
-        const data = await res.json();
-        setQrPreviewTable({ ...table, qr_token: data.table.qr_token });
-      }
+    const data = await safeParseJson<{
+      error?: string;
+      table?: RestaurantTable;
+    }>(res);
+    if (!res.ok) {
+      setError(data?.error || "Could not regenerate QR token.");
+      return;
+    }
+    await reloadTables();
+    if (qrPreviewTable?.id === table.id && data?.table) {
+      setQrPreviewTable({ ...table, qr_token: data.table.qr_token });
     }
   };
 
   const handleToggleActive = async (table: HydratedTable) => {
-    await fetch(`/api/admin/tables/${table.id}`, {
+    setError(null);
+    const res = await fetch(`/api/admin/tables/${table.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ is_active: !table.is_active }),
     });
+    const data = await safeParseJson<{ error?: string }>(res);
+    if (!res.ok) {
+      setError(data?.error || "Could not update table status.");
+      return;
+    }
     await reloadTables();
   };
 
-  const handleDeleteTable = async (table: HydratedTable) => {
-    if (!window.confirm(`Delete or deactivate ${table.table_number}?`)) return;
-    await fetch(`/api/admin/tables/${table.id}`, { method: "DELETE" });
+  const confirmDeleteTable = async (table: HydratedTable) => {
+    setError(null);
+    const res = await fetch(`/api/admin/tables/${table.id}`, {
+      method: "DELETE",
+    });
+    const data = await safeParseJson<{ error?: string }>(res);
+    if (!res.ok) {
+      setError(data?.error || "Could not delete table.");
+      return;
+    }
     await reloadTables();
   };
 
@@ -188,30 +207,39 @@ export function TablesManagerClient({
       return;
     }
 
-    const data = await res.json();
+    const data = await safeParseJson<{ error?: string }>(res);
     if (res.status === 409) {
-      const note = window.prompt(
-        `${data.error}\n\nTo perform an authorized exceptional force-close, enter a reason (or Cancel):`
-      );
-      if (note && note.trim()) {
-        const forceRes = await fetch(
-          `/api/admin/tables/sessions/${table.open_session.id}/close`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ forceClose: true, closeNote: note.trim() }),
-          }
-        );
-        if (forceRes.ok) {
-          await reloadTables();
-        } else {
-          const forceErr = await forceRes.json();
-          setError(forceErr.error || "Could not force-close session.");
-        }
-      }
+      setForceClosePrompt({
+        table,
+        message:
+          data?.error ||
+          "Pending payments remain on this table session. Enter an authorization note to force-close.",
+      });
     } else {
-      setError(data.error || "Could not close table session.");
+      setError(data?.error || "Could not close table session.");
     }
+  };
+
+  const confirmForceCloseSession = async (
+    table: HydratedTable,
+    closeNote: string
+  ) => {
+    if (!table.open_session) return;
+    setError(null);
+    const forceRes = await fetch(
+      `/api/admin/tables/sessions/${table.open_session.id}/close`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ forceClose: true, closeNote }),
+      }
+    );
+    const data = await safeParseJson<{ error?: string }>(forceRes);
+    if (!forceRes.ok) {
+      setError(data?.error || "Could not force-close session.");
+      return;
+    }
+    await reloadTables();
   };
 
   const downloadSvg = () => {
@@ -357,7 +385,7 @@ export function TablesManagerClient({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleDeleteTable(t)}
+                    onClick={() => setDeleteTarget(t)}
                     className="p-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50"
                     title="Delete / Deactivate table"
                   >
@@ -435,7 +463,7 @@ export function TablesManagerClient({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleRegenerateQr(t)}
+                    onClick={() => setRegenTarget(t)}
                     className="px-2.5 py-2 rounded-xl border border-[#e8ded1] text-xs font-semibold hover:bg-[#f5efe6]"
                     title="Regenerate QR Token"
                   >
@@ -585,6 +613,54 @@ export function TablesManagerClient({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(regenTarget)}
+        title={`Regenerate QR for ${regenTarget?.table_number ?? "Table"}?`}
+        description="The previous printed QR code will become invalid immediately. Print or display the newly generated QR code right away."
+        confirmLabel="Regenerate QR"
+        variant="danger"
+        onCancel={() => setRegenTarget(null)}
+        onConfirm={() => {
+          if (!regenTarget) return;
+          const target = regenTarget;
+          setRegenTarget(null);
+          void confirmRegenerateQr(target);
+        }}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Remove ${deleteTarget?.table_number ?? "Table"}?`}
+        description="If this table has existing orders or dining sessions, it will be deactivated safely to preserve historical records; otherwise it will be deleted."
+        confirmLabel="Confirm"
+        variant="danger"
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (!deleteTarget) return;
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          void confirmDeleteTable(target);
+        }}
+      />
+
+      <ConfirmModal
+        open={Boolean(forceClosePrompt)}
+        title={`Force-Close ${forceClosePrompt?.table.table_number ?? "Table"} Session?`}
+        description={forceClosePrompt?.message || ""}
+        confirmLabel="Authorize Force-Close"
+        variant="danger"
+        inputLabel="Owner Authorization Reason *"
+        inputPlaceholder="e.g., Settled via direct cash / guest walked out"
+        inputRequired
+        onCancel={() => setForceClosePrompt(null)}
+        onConfirm={(note) => {
+          if (!forceClosePrompt) return;
+          const target = forceClosePrompt.table;
+          setForceClosePrompt(null);
+          void confirmForceCloseSession(target, note);
+        }}
+      />
     </div>
   );
 }

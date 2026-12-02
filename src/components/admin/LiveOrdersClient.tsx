@@ -22,13 +22,16 @@ import {
   OrderStatusBadge,
   PaymentStatusBadge,
 } from "@/components/shared/badges";
+import { ConfirmModal } from "@/components/shared/ConfirmModal";
 import { createClient } from "@/lib/supabase/client";
 import {
   cn,
   formatBusinessTime,
   formatINR,
-  getElapsedMinutes,
+  getBusinessDateKey,
+  safeParseJson,
 } from "@/lib/utils";
+import { getElapsedMinutes } from "@/lib/utils";
 import { buildWhatsAppCustomerContactUrl } from "@/lib/whatsapp";
 import type { OrderStatus, OrderWithDetails } from "@/types/database";
 
@@ -122,73 +125,302 @@ export function LiveOrdersClient({
   const [selectedOrder, setSelectedOrder] = useState<OrderWithDetails | null>(
     null
   );
+  const [cancelTargetOrder, setCancelTargetOrder] =
+    useState<OrderWithDetails | null>(null);
+  const [showUnpaidUpi, setShowUnpaidUpi] = useState(true);
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const knownIdsRef = useRef<Set<string>>(new Set(initialOrders.map((o) => o.id)));
+  const mutedRef = useRef(muted);
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
 
-  const fetchOrders = useCallback(async (announceNew = false) => {
-    try {
-      const res = await fetch("/api/admin/orders", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      const incoming: OrderWithDetails[] = data.orders ?? [];
+  // Track recent self-initiated mutations so their own Realtime echo doesn't trigger a redundant refetch.
+  const recentOrderMutationsRef = useRef<
+    Map<string, { updatedAt: string; expiresAt: number }>
+  >(new Map());
+  const recentPaymentMutationsRef = useRef<Map<string, number>>(new Map());
+  const pendingSyncRef = useRef<Map<string, boolean>>(new Map());
+  const syncTimerRef = useRef<number | null>(null);
 
+  const announceNewOrders = useCallback((newlyArrived: OrderWithDetails[]) => {
+    if (newlyArrived.length === 0) return;
+    const latest = newlyArrived[newlyArrived.length - 1];
+    setNewOrderBanner(
+      `New Order ${latest.order_number} from ${latest.table_number_snapshot}!`
+    );
+    if (!mutedRef.current) {
+      const played = playNotificationChime();
+      if (!played) setAudioBlockedWarning(true);
+    }
+  }, []);
+
+  const mergePatchedOrders = useCallback(
+    (incoming: OrderWithDetails[], announceNew: boolean) => {
+      if (incoming.length === 0) return;
       if (announceNew) {
         const newlyArrived = incoming.filter(
           (o) => !knownIdsRef.current.has(o.id)
         );
-        if (newlyArrived.length > 0) {
-          const latest = newlyArrived[newlyArrived.length - 1];
-          setNewOrderBanner(
-            `New Order ${latest.order_number} from ${latest.table_number_snapshot}!`
-          );
-          if (!muted) {
-            const played = playNotificationChime();
-            if (!played) setAudioBlockedWarning(true);
-          }
-        }
+        announceNewOrders(newlyArrived);
       }
 
-      knownIdsRef.current = new Set(incoming.map((o) => o.id));
-      setOrders(incoming);
-    } catch {
-      // ignore transient network errors
+      for (const item of incoming) {
+        knownIdsRef.current.add(item.id);
+      }
+
+      const byId = new Map(incoming.map((o) => [o.id, o]));
+      setOrders((prev) => {
+        const seen = new Set<string>();
+        const updated = prev.map((existing) => {
+          const replacement = byId.get(existing.id);
+          if (replacement) {
+            seen.add(existing.id);
+            return replacement;
+          }
+          return existing;
+        });
+
+        const additions = incoming.filter((o) => !seen.has(o.id));
+        if (additions.length === 0) return updated;
+
+        return [...additions, ...updated]
+          .sort(
+            (a, b) =>
+              new Date(b.placed_at).getTime() - new Date(a.placed_at).getTime()
+          )
+          .slice(0, 150);
+      });
+
+      setSelectedOrder((curr) => (curr ? byId.get(curr.id) ?? curr : null));
+    },
+    [announceNewOrders]
+  );
+
+  const applyLocalOrderUpdate = useCallback((updatedOrder: OrderWithDetails) => {
+    knownIdsRef.current.add(updatedOrder.id);
+    recentOrderMutationsRef.current.set(updatedOrder.id, {
+      updatedAt: updatedOrder.updated_at,
+      expiresAt: Date.now() + 4500,
+    });
+    setOrders((prev) =>
+      prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o))
+    );
+    setSelectedOrder((curr) =>
+      curr?.id === updatedOrder.id ? updatedOrder : curr
+    );
+  }, []);
+
+  const shouldIgnoreSelfEvent = useCallback(
+    (table: "orders" | "payments", orderId: string, payloadUpdatedAt?: string) => {
+      const now = Date.now();
+      for (const [id, entry] of recentOrderMutationsRef.current.entries()) {
+        if (entry.expiresAt <= now) recentOrderMutationsRef.current.delete(id);
+      }
+      for (const [id, expiresAt] of recentPaymentMutationsRef.current.entries()) {
+        if (expiresAt <= now) recentPaymentMutationsRef.current.delete(id);
+      }
+
+      if (table === "payments") {
+        const expiresAt = recentPaymentMutationsRef.current.get(orderId);
+        return Boolean(expiresAt && expiresAt > now);
+      }
+
+      const orderEntry = recentOrderMutationsRef.current.get(orderId);
+      const paymentExpiresAt = recentPaymentMutationsRef.current.get(orderId);
+      if (paymentExpiresAt && paymentExpiresAt > now) {
+        return true;
+      }
+      if (!orderEntry || orderEntry.expiresAt <= now) return false;
+      if (!payloadUpdatedAt) return true;
+      return (
+        new Date(payloadUpdatedAt).getTime() <=
+        new Date(orderEntry.updatedAt).getTime()
+      );
+    },
+    []
+  );
+
+  const fetchOrders = useCallback(
+    async (announceNew = false) => {
+      try {
+        const res = await fetch("/api/admin/orders?limit=150", {
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const data = await safeParseJson<{ orders?: OrderWithDetails[] }>(res);
+        const incoming: OrderWithDetails[] = data?.orders ?? [];
+
+        if (announceNew) {
+          const newlyArrived = incoming.filter(
+            (o) => !knownIdsRef.current.has(o.id)
+          );
+          announceNewOrders(newlyArrived);
+        }
+
+        knownIdsRef.current = new Set(incoming.map((o) => o.id));
+        setOrders(incoming);
+        setSelectedOrder((curr) => {
+          if (!curr) return null;
+          return incoming.find((o) => o.id === curr.id) ?? curr;
+        });
+      } catch {
+        // ignore transient network errors
+      }
+    },
+    [announceNewOrders]
+  );
+
+  const flushPendingSync = useCallback(async () => {
+    const entries = Array.from(pendingSyncRef.current.entries());
+    pendingSyncRef.current.clear();
+    if (entries.length === 0) return;
+
+    const anyAnnounce = entries.some(([, announce]) => announce);
+    if (entries.length > 5) {
+      await fetchOrders(anyAnnounce);
+      return;
     }
-  }, [muted]);
+
+    const results = await Promise.all(
+      entries.map(async ([orderId]) => {
+        try {
+          const res = await fetch(`/api/admin/orders/${orderId}`, {
+            cache: "no-store",
+          });
+          if (!res.ok) return null;
+          const data = await safeParseJson<{ order?: OrderWithDetails }>(res);
+          return data?.order ?? null;
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    const hydrated = results.filter((o): o is OrderWithDetails => o !== null);
+    mergePatchedOrders(hydrated, anyAnnounce);
+  }, [fetchOrders, mergePatchedOrders]);
+
+  const queueOrderSync = useCallback(
+    (orderId: string, announceNew: boolean) => {
+      const prevAnnounce = pendingSyncRef.current.get(orderId) ?? false;
+      pendingSyncRef.current.set(orderId, prevAnnounce || announceNew);
+      if (syncTimerRef.current !== null) return;
+      syncTimerRef.current = window.setTimeout(() => {
+        syncTimerRef.current = null;
+        void flushPendingSync();
+      }, 180);
+    },
+    [flushPendingSync]
+  );
 
   useEffect(() => {
     let channel: ReturnType<ReturnType<typeof createClient>["channel"]> | null =
       null;
+    let pollInterval: number | null = null;
+    let startupGuardTimer: number | null = null;
+    let needsCatchupSync = false;
+
+    const startFallbackPolling = () => {
+      if (pollInterval !== null) return;
+      pollInterval = window.setInterval(() => {
+        void fetchOrders(true);
+      }, 15000);
+    };
+
+    const stopFallbackPolling = () => {
+      if (pollInterval === null) return;
+      window.clearInterval(pollInterval);
+      pollInterval = null;
+    };
+
     try {
       const supabase = createClient();
+      startupGuardTimer = window.setTimeout(() => {
+        needsCatchupSync = true;
+        startFallbackPolling();
+      }, 6000);
+
       channel = supabase
         .channel("admin-live-orders-board")
         .on(
           "postgres_changes",
           { event: "INSERT", schema: "public", table: "orders" },
-          () => void fetchOrders(true)
+          (payload) => {
+            const newId = (payload.new as { id?: string } | undefined)?.id;
+            if (newId) {
+              queueOrderSync(newId, true);
+            } else {
+              void fetchOrders(true);
+            }
+          }
         )
         .on(
           "postgres_changes",
           { event: "UPDATE", schema: "public", table: "orders" },
-          () => void fetchOrders(false)
+          (payload) => {
+            const row = payload.new as
+              | { id?: string; updated_at?: string }
+              | undefined;
+            if (!row?.id) {
+              void fetchOrders(false);
+              return;
+            }
+            if (shouldIgnoreSelfEvent("orders", row.id, row.updated_at)) {
+              return;
+            }
+            queueOrderSync(row.id, false);
+          }
         )
         .on(
           "postgres_changes",
           { event: "*", schema: "public", table: "payments" },
-          () => void fetchOrders(false)
+          (payload) => {
+            const orderId =
+              (payload.new as { order_id?: string } | undefined)?.order_id ||
+              (payload.old as { order_id?: string } | undefined)?.order_id;
+            if (!orderId) {
+              void fetchOrders(false);
+              return;
+            }
+            if (shouldIgnoreSelfEvent("payments", orderId)) {
+              return;
+            }
+            queueOrderSync(orderId, false);
+          }
         )
-        .subscribe();
+        .subscribe((status) => {
+          if (status === "SUBSCRIBED") {
+            if (startupGuardTimer !== null) {
+              window.clearTimeout(startupGuardTimer);
+              startupGuardTimer = null;
+            }
+            stopFallbackPolling();
+            if (needsCatchupSync) {
+              needsCatchupSync = false;
+              void fetchOrders(true);
+            }
+          } else if (
+            status === "CHANNEL_ERROR" ||
+            status === "TIMED_OUT" ||
+            status === "CLOSED"
+          ) {
+            needsCatchupSync = true;
+            startFallbackPolling();
+          }
+        });
     } catch {
-      // fallback polling
+      startFallbackPolling();
     }
 
-    const interval = window.setInterval(() => {
-      void fetchOrders(true);
-    }, 15000);
-
     return () => {
-      window.clearInterval(interval);
+      if (startupGuardTimer !== null) window.clearTimeout(startupGuardTimer);
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+      stopFallbackPolling();
       if (channel) {
         try {
           const supabase = createClient();
@@ -198,7 +430,7 @@ export function LiveOrdersClient({
         }
       }
     };
-  }, [fetchOrders]);
+  }, [fetchOrders, queueOrderSync, shouldIgnoreSelfEvent]);
 
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -216,13 +448,14 @@ export function LiveOrdersClient({
         return false;
       }
       if (dateFilter) {
-        const dk = new Intl.DateTimeFormat("en-CA", {
-          timeZone: timezone,
-          year: "numeric",
-          month: "2-digit",
-          day: "2-digit",
-        }).format(new Date(o.placed_at));
-        if (dk !== dateFilter) return false;
+        if (getBusinessDateKey(o.placed_at, timezone) !== dateFilter) return false;
+      }
+      if (
+        !showUnpaidUpi &&
+        o.payment_method === "UPI" &&
+        (o.payment_status === "PENDING" || o.payment_status === "FAILED")
+      ) {
+        return false;
       }
       if (q) {
         const matches =
@@ -242,6 +475,7 @@ export function LiveOrdersClient({
     dateFilter,
     searchQuery,
     timezone,
+    showUnpaidUpi,
   ]);
 
   const handleStatusChange = async (
@@ -257,17 +491,15 @@ export function LiveOrdersClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status, cancellationReason }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setActionError(data.error || "Could not update order status.");
+      const data = await safeParseJson<{
+        error?: string;
+        order?: OrderWithDetails;
+      }>(res);
+      if (!res.ok || !data?.order) {
+        setActionError(data?.error || "Could not update order status.");
         return;
       }
-      setOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? data.order : o))
-      );
-      if (selectedOrder?.id === orderId) {
-        setSelectedOrder(data.order);
-      }
+      applyLocalOrderUpdate(data.order);
     } finally {
       setBusyOrderId(null);
     }
@@ -284,17 +516,19 @@ export function LiveOrdersClient({
           reason: "Counter payment collected by owner on Live Orders board",
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setActionError(data.error || "Could not mark payment as paid.");
+      const data = await safeParseJson<{
+        error?: string;
+        order?: OrderWithDetails;
+      }>(res);
+      if (!res.ok || !data?.order) {
+        setActionError(data?.error || "Could not mark payment as paid.");
         return;
       }
-      setOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? data.order : o))
+      recentPaymentMutationsRef.current.set(
+        data.order.id,
+        Date.now() + 4500
       );
-      if (selectedOrder?.id === orderId) {
-        setSelectedOrder(data.order);
-      }
+      applyLocalOrderUpdate(data.order);
     } finally {
       setBusyOrderId(null);
     }
@@ -352,6 +586,15 @@ export function LiveOrdersClient({
             {totalQty} item{totalQty === 1 ? "" : "s"}
           </span>
         </div>
+
+        {order.payment_method === "UPI" &&
+          (order.payment_status === "PENDING" ||
+            order.payment_status === "FAILED") &&
+          order.order_status !== "CANCELLED" && (
+            <div className="rounded-xl bg-red-50 border border-red-200 px-2.5 py-1.5 text-[11px] font-bold text-red-800">
+              Awaiting UPI Payment — Verify before preparing
+            </div>
+          )}
 
         {/* Items & Customizations */}
         <div className="bg-[#fffbf5] rounded-xl p-2.5 border border-[#f5efe6] space-y-1.5 text-xs">
@@ -446,15 +689,7 @@ export function LiveOrdersClient({
                 <button
                   type="button"
                   disabled={isBusy}
-                  onClick={() => {
-                    const reason = window.prompt(
-                      `Cancel ${order.order_number}? Enter reason:`,
-                      "Cancelled by kitchen"
-                    );
-                    if (reason !== null) {
-                      void handleStatusChange(order.id, "CANCELLED", reason);
-                    }
-                  }}
+                  onClick={() => setCancelTargetOrder(order)}
                   className="py-1.5 px-2 rounded-lg border border-red-200 bg-red-50 text-[11px] font-semibold text-red-700 hover:bg-red-100"
                   title="Cancel Order"
                 >
@@ -617,6 +852,14 @@ export function LiveOrdersClient({
             className="px-2 py-2 rounded-xl border border-[#e8ded1] text-xs bg-white"
           />
         </div>
+        <label className="sm:col-span-2 lg:col-span-6 inline-flex items-center gap-2 text-xs font-semibold text-[#6b5e54] pt-0.5">
+          <input
+            type="checkbox"
+            checked={showUnpaidUpi}
+            onChange={(e) => setShowUnpaidUpi(e.target.checked)}
+          />
+          Show unpaid / awaiting UPI orders on board
+        </label>
       </div>
 
       {/* Kanban Columns or Filtered List */}
@@ -789,6 +1032,28 @@ export function LiveOrdersClient({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(cancelTargetOrder)}
+        title={`Cancel ${cancelTargetOrder?.order_number ?? "Order"}`}
+        description="Cancelling stops kitchen preparation and updates the customer tracking screen immediately."
+        confirmLabel="Cancel Order"
+        variant="danger"
+        inputLabel="Cancellation Reason *"
+        inputPlaceholder="e.g., Item unavailable / Guest requested cancellation"
+        initialInputValue="Cancelled by kitchen"
+        inputRequired
+        busy={Boolean(
+          cancelTargetOrder && busyOrderId === cancelTargetOrder.id
+        )}
+        onCancel={() => setCancelTargetOrder(null)}
+        onConfirm={(reason) => {
+          if (!cancelTargetOrder) return;
+          const id = cancelTargetOrder.id;
+          setCancelTargetOrder(null);
+          void handleStatusChange(id, "CANCELLED", reason);
+        }}
+      />
     </div>
   );
 }

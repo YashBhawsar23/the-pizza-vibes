@@ -30,8 +30,8 @@ export default function AdminLoginPage() {
         return;
       }
 
-      // Verify user has an active admin_users record via a protected admin endpoint
-      const checkRes = await fetch("/api/admin/settings");
+      // Verify user has an active admin_users record via lightweight endpoint
+      const checkRes = await fetch("/api/admin/me");
       if (!checkRes.ok) {
         await supabase.auth.signOut();
         setError(

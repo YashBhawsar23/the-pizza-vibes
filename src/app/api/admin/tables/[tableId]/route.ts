@@ -62,13 +62,19 @@ export async function DELETE(
     const { tableId } = await context.params;
     const supabase = createServiceRoleClient();
 
-    const { count } = await supabase
-      .from("orders")
-      .select("id", { count: "exact", head: true })
-      .eq("table_id", tableId);
+    const [ordersCountRes, sessionsCountRes] = await Promise.all([
+      supabase
+        .from("orders")
+        .select("id", { count: "exact", head: true })
+        .eq("table_id", tableId),
+      supabase
+        .from("table_sessions")
+        .select("id", { count: "exact", head: true })
+        .eq("table_id", tableId),
+    ]);
 
-    if ((count ?? 0) > 0) {
-      // Soft-deactivate if table has historical orders so FK integrity is preserved
+    if ((ordersCountRes.count ?? 0) > 0 || (sessionsCountRes.count ?? 0) > 0) {
+      // Soft-deactivate if table has historical orders or sessions so FK integrity is preserved
       const { data, error } = await supabase
         .from("restaurant_tables")
         .update({ is_active: false })

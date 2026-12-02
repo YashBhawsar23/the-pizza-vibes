@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
+import {
+  checkDistributedRateLimit,
+  getClientIp,
+} from "@/lib/security/rate-limit";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { createOrderSchema } from "@/lib/validations/schemas";
 import { OrderValidationError } from "@/services/order-pricing";
@@ -8,8 +11,14 @@ import { placeOrder } from "@/services/order-service";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
+  const supabase = createServiceRoleClient();
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`create-order:${ip}`, 20, 60_000);
+  const rl = await checkDistributedRateLimit(
+    supabase,
+    `create-order:${ip}`,
+    20,
+    60_000
+  );
   if (!rl.allowed) {
     return NextResponse.json(
       { error: "Too many order attempts. Please wait a minute." },
@@ -30,7 +39,6 @@ export async function POST(request: Request) {
       );
     }
 
-    const supabase = createServiceRoleClient();
     const result = await placeOrder(supabase, parsed.data);
 
     return NextResponse.json(

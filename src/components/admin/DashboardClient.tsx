@@ -11,7 +11,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   OrderStatusBadge,
   PaymentStatusBadge,
@@ -43,40 +43,59 @@ export function DashboardClient({
   const [endDate, setEndDate] = useState(initialEndDate);
   const [loading, setLoading] = useState(false);
 
-  const refreshData = useCallback(
-    async (sDate = startDate, eDate = endDate) => {
-      setLoading(true);
-      try {
-        const [repRes, ordRes] = await Promise.all([
-          fetch(`/api/admin/reports?startDate=${sDate}&endDate=${eDate}`, {
-            cache: "no-store",
-          }),
-          fetch(`/api/admin/orders`, { cache: "no-store" }),
-        ]);
+  // Keep active query window separate from draft date inputs so Realtime stays mounted while picking dates.
+  const appliedRangeRef = useRef({
+    startDate: initialStartDate,
+    endDate: initialEndDate,
+  });
+  const refreshRequestIdRef = useRef(0);
+  const realtimeDebounceRef = useRef<number | null>(null);
 
-        if (repRes.ok) {
-          const repData = await repRes.json();
-          if (repData.summary) setSummary(repData.summary);
-        }
-        if (ordRes.ok) {
-          const ordData = await ordRes.json();
-          const list: OrderWithDetails[] = ordData.orders ?? [];
-          setRecentOrders(
-            [...list]
-              .sort(
-                (a, b) =>
-                  new Date(b.placed_at).getTime() -
-                  new Date(a.placed_at).getTime()
-              )
-              .slice(0, 8)
-          );
-        }
-      } finally {
+  const refreshData = useCallback(async (sDate?: string, eDate?: string) => {
+    const targetStart = sDate ?? appliedRangeRef.current.startDate;
+    const targetEnd = eDate ?? appliedRangeRef.current.endDate;
+    appliedRangeRef.current = { startDate: targetStart, endDate: targetEnd };
+
+    const reqId = ++refreshRequestIdRef.current;
+    setLoading(true);
+    try {
+      const [repRes, ordRes] = await Promise.all([
+        fetch(
+          `/api/admin/reports?startDate=${targetStart}&endDate=${targetEnd}`,
+          {
+            cache: "no-store",
+          }
+        ),
+        fetch(`/api/admin/orders?limit=8`, { cache: "no-store" }),
+      ]);
+
+      if (reqId !== refreshRequestIdRef.current) return;
+
+      if (repRes.ok) {
+        const repData = await repRes.json();
+        if (repData.summary) setSummary(repData.summary);
+      }
+      if (ordRes.ok) {
+        const ordData = await ordRes.json();
+        const list: OrderWithDetails[] = ordData.orders ?? [];
+        setRecentOrders(list.slice(0, 8));
+      }
+    } finally {
+      if (reqId === refreshRequestIdRef.current) {
         setLoading(false);
       }
-    },
-    [startDate, endDate]
-  );
+    }
+  }, []);
+
+  const scheduleRealtimeRefresh = useCallback(() => {
+    if (realtimeDebounceRef.current !== null) {
+      window.clearTimeout(realtimeDebounceRef.current);
+    }
+    realtimeDebounceRef.current = window.setTimeout(() => {
+      realtimeDebounceRef.current = null;
+      void refreshData();
+    }, 1000);
+  }, [refreshData]);
 
   useEffect(() => {
     let channel: ReturnType<ReturnType<typeof createClient>["channel"]> | null =
@@ -88,12 +107,12 @@ export function DashboardClient({
         .on(
           "postgres_changes",
           { event: "*", schema: "public", table: "orders" },
-          () => void refreshData()
+          () => scheduleRealtimeRefresh()
         )
         .on(
           "postgres_changes",
           { event: "*", schema: "public", table: "payments" },
-          () => void refreshData()
+          () => scheduleRealtimeRefresh()
         )
         .subscribe();
     } catch {
@@ -101,6 +120,10 @@ export function DashboardClient({
     }
 
     return () => {
+      if (realtimeDebounceRef.current !== null) {
+        window.clearTimeout(realtimeDebounceRef.current);
+        realtimeDebounceRef.current = null;
+      }
       if (channel) {
         try {
           const supabase = createClient();
@@ -110,7 +133,7 @@ export function DashboardClient({
         }
       }
     };
-  }, [refreshData]);
+  }, [scheduleRealtimeRefresh]);
 
   const applyPreset = (daysBack: number) => {
     const now = new Date();
@@ -245,7 +268,7 @@ export function DashboardClient({
           />
           <button
             type="button"
-            onClick={() => void refreshData()}
+            onClick={() => void refreshData(startDate, endDate)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-[#1c1917] text-white hover:bg-[#292524]"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />

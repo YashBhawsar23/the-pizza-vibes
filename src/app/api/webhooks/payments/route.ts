@@ -14,7 +14,17 @@ export async function POST(request: Request) {
       request.headers.get("x-sandbox-signature") ||
       "";
 
-    const payload = JSON.parse(rawBody) as {
+    const provider = getPaymentProvider();
+
+    // Verify cryptographic webhook signature BEFORE parsing JSON
+    if (!provider.verifyWebhookSignature(rawBody, signatureHeader)) {
+      return NextResponse.json(
+        { error: "Invalid webhook signature." },
+        { status: 401 }
+      );
+    }
+
+    let payload: {
       event?: string;
       event_id?: string;
       payload?: {
@@ -22,39 +32,86 @@ export async function POST(request: Request) {
           entity?: {
             id?: string;
             order_id?: string;
+            amount?: number;
+            currency?: string;
+          };
+        };
+        refund?: {
+          entity?: {
+            id?: string;
+            payment_id?: string;
+            amount?: number;
+            currency?: string;
           };
         };
       };
     };
 
-    const eventType = payload.event || "payment.captured";
-    const gatewayOrderId = payload.payload?.payment?.entity?.order_id || "";
-    const gatewayPaymentId = payload.payload?.payment?.entity?.id || "";
-    const eventId =
-      request.headers.get("x-razorpay-event-id") ||
-      payload.event_id ||
-      `${eventType}:${gatewayOrderId}:${gatewayPaymentId}`;
-
-    if (!gatewayOrderId) {
+    try {
+      payload = JSON.parse(rawBody);
+    } catch {
       return NextResponse.json(
-        { error: "Missing gateway order_id in webhook payload." },
+        { error: "Malformed JSON webhook body." },
         { status: 400 }
       );
     }
 
-    const provider = getPaymentProvider();
-    const supabase = createServiceRoleClient();
+    const eventType = payload.event;
+    if (!eventType) {
+      return NextResponse.json(
+        { error: "Missing event type in webhook payload." },
+        { status: 400 }
+      );
+    }
 
+    const paymentEntity = payload.payload?.payment?.entity;
+    const refundEntity = payload.payload?.refund?.entity;
+
+    const gatewayOrderId = paymentEntity?.order_id || "";
+    const gatewayPaymentId =
+      paymentEntity?.id || refundEntity?.payment_id || "";
+    const amountPaise =
+      typeof refundEntity?.amount === "number"
+        ? refundEntity.amount
+        : typeof paymentEntity?.amount === "number"
+          ? paymentEntity.amount
+          : undefined;
+    const currency =
+      refundEntity?.currency || paymentEntity?.currency || "INR";
+
+    const eventId =
+      request.headers.get("x-razorpay-event-id") ||
+      payload.event_id ||
+      `${eventType}:${gatewayOrderId}:${gatewayPaymentId}:${refundEntity?.id || ""}`;
+
+    if (!gatewayOrderId && !gatewayPaymentId) {
+      return NextResponse.json(
+        { error: "Missing payment/order reference in webhook payload." },
+        { status: 400 }
+      );
+    }
+
+    const supabase = createServiceRoleClient();
     const result = await processPaymentWebhook(supabase, {
       providerName: provider.providerName(),
       eventId,
       eventType,
       gatewayOrderId,
       gatewayPaymentId,
+      amountPaise,
+      currency,
       rawBody,
       signatureHeader,
+      skipSignatureCheck: true, // already verified above
       payload: payload as unknown as Record<string, unknown>,
     });
+
+    if (result.amountMismatch) {
+      return NextResponse.json(
+        { error: "Payment amount or currency mismatch.", ...result },
+        { status: 400 }
+      );
+    }
 
     return NextResponse.json({ ok: true, ...result });
   } catch (err) {

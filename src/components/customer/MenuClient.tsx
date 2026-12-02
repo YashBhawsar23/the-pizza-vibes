@@ -19,7 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { ProductCustomizerModal } from "@/components/customer/ProductCustomizerModal";
 import { FoodTypeBadge, PizzaVibesBrand } from "@/components/shared/badges";
 import { useTableCart } from "@/hooks/use-cart";
@@ -28,6 +28,7 @@ import {
   cn,
   formatINR,
   normalizeIndianPhone,
+  safeParseJson,
 } from "@/lib/utils";
 import type {
   CartItem,
@@ -87,12 +88,43 @@ export function MenuClient({
   const [sandboxCheckout, setSandboxCheckout] =
     useState<SandboxCheckoutState | null>(null);
   const [sandboxProcessing, setSandboxProcessing] = useState(false);
+  const idempotencyRef = useRef<{ sig: string; key: string } | null>(null);
 
   const productsById = useMemo(() => {
     const map = new Map<string, MenuProduct>();
     for (const p of products) map.set(p.id, p);
     return map;
   }, [products]);
+
+  const unavailableCartItems = useMemo(() => {
+    return cart.items.filter((it) => {
+      const live = productsById.get(it.productId);
+      return !live || !live.is_available || !live.is_in_stock;
+    });
+  }, [cart.items, productsById]);
+
+  const getStableIdempotencyKey = () => {
+    const sig = JSON.stringify({
+      items: cart.items.map((i) => ({
+        p: i.productId,
+        q: i.quantity,
+        o: i.selectedOptions.map((x) => x.optionId),
+        a: i.selectedAddons.map((x) => x.addonId),
+        n: i.specialNote || "",
+      })),
+      note: cart.specialInstructions,
+      pm: paymentMethod,
+    });
+    if (idempotencyRef.current && idempotencyRef.current.sig === sig) {
+      return idempotencyRef.current.key;
+    }
+    const key =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? `ord_${crypto.randomUUID()}`
+        : `ord_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    idempotencyRef.current = { sig, key };
+    return key;
+  };
 
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -202,19 +234,22 @@ export function MenuClient({
           }),
         });
         if (!verifyRes.ok) {
-          const data = await verifyRes.json();
-          setCheckoutError(data.error || "Payment verification failed.");
+          const data = await safeParseJson<{ error?: string }>(verifyRes);
+          setCheckoutError(data?.error || "Payment verification failed.");
           return;
         }
         cart.clearCart();
+        idempotencyRef.current = null;
         router.push(
           `/order/${order.id}/tracking?token=${encodeURIComponent(order.public_access_token)}`
         );
       },
       modal: {
         ondismiss: () => {
-          setCheckoutError(
-            "Payment window closed before completion. Your order is not marked paid."
+          cart.clearCart();
+          idempotencyRef.current = null;
+          router.push(
+            `/order/${order.id}/tracking?token=${encodeURIComponent(order.public_access_token)}`
           );
         },
       },
@@ -228,6 +263,13 @@ export function MenuClient({
 
     if (!isStoreOpen) {
       setCheckoutError("Ordering is currently closed.");
+      return;
+    }
+
+    if (unavailableCartItems.length > 0) {
+      setCheckoutError(
+        `"${unavailableCartItems[0].productName}" is no longer available. Please remove it from your cart before ordering.`
+      );
       return;
     }
 
@@ -246,10 +288,7 @@ export function MenuClient({
 
     setSubmitting(true);
     try {
-      const idempotencyKey =
-        typeof crypto !== "undefined" && crypto.randomUUID
-          ? `ord_${crypto.randomUUID()}`
-          : `ord_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      const idempotencyKey = getStableIdempotencyKey();
 
       const res = await fetch("/api/orders", {
         method: "POST",
@@ -270,9 +309,19 @@ export function MenuClient({
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        setCheckoutError(data.error || "Could not place order.");
+      const data = await safeParseJson<{
+        error?: string;
+        order?: OrderWithDetails;
+        gatewayOrder?: {
+          provider: string;
+          gatewayOrderId: string;
+          amountPaise: number;
+          currency: string;
+          keyId: string;
+        } | null;
+      }>(res);
+      if (!res.ok || !data?.order) {
+        setCheckoutError(data?.error || "Could not place order.");
         return;
       }
 
@@ -280,6 +329,7 @@ export function MenuClient({
 
       if (paymentMethod === "COUNTER") {
         cart.clearCart();
+        idempotencyRef.current = null;
         router.push(
           `/order/${createdOrder.id}/tracking?token=${encodeURIComponent(createdOrder.public_access_token)}`
         );
@@ -324,22 +374,17 @@ export function MenuClient({
           outcome,
         }),
       });
-      const data = await res.json();
+      const data = await safeParseJson<{ error?: string }>(res);
       if (!res.ok) {
-        setCheckoutError(data.error || "Sandbox authorization failed.");
+        setCheckoutError(data?.error || "Sandbox authorization failed.");
         return;
       }
-      if (outcome === "FAILED") {
-        setSandboxCheckout(null);
-        setCheckoutError(
-          "Test payment failed as simulated. Your order remains unpaid; you may retry or choose Pay at Counter."
-        );
-        return;
-      }
-
       cart.clearCart();
+      idempotencyRef.current = null;
+      const targetOrder = sandboxCheckout.order;
+      setSandboxCheckout(null);
       router.push(
-        `/order/${sandboxCheckout.order.id}/tracking?token=${encodeURIComponent(sandboxCheckout.order.public_access_token)}`
+        `/order/${targetOrder.id}/tracking?token=${encodeURIComponent(targetOrder.public_access_token)}`
       );
     } catch {
       setCheckoutError("Network error during sandbox payment.");
@@ -663,6 +708,15 @@ export function MenuClient({
                 </div>
               ) : (
                 <>
+                  {unavailableCartItems.length > 0 && (
+                    <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-900 font-medium">
+                      Some items in your cart are now out of stock or
+                      unavailable (
+                      {unavailableCartItems.map((i) => i.productName).join(", ")}
+                      ). Please remove them before placing your order.
+                    </div>
+                  )}
+
                   {/* Cart Items */}
                   <div className="space-y-3">
                     {cart.items.map((item) => {

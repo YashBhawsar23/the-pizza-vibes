@@ -11,7 +11,8 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { FoodTypeBadge } from "@/components/shared/badges";
-import { cn, formatINR } from "@/lib/utils";
+import { ConfirmModal } from "@/components/shared/ConfirmModal";
+import { cn, formatINR, safeParseJson } from "@/lib/utils";
 import type { FoodType, MenuCategory, MenuProduct } from "@/types/database";
 
 interface Props {
@@ -20,6 +21,7 @@ interface Props {
 }
 
 interface EditableOption {
+  id?: string;
   name: string;
   priceDeltaRupees: string;
   is_default: boolean;
@@ -27,6 +29,7 @@ interface EditableOption {
 }
 
 interface EditableGroup {
+  id?: string;
   name: string;
   selection_type: "SINGLE" | "MULTIPLE";
   is_required: boolean;
@@ -34,6 +37,7 @@ interface EditableGroup {
 }
 
 interface EditableAddon {
+  id?: string;
   name: string;
   priceRupees: string;
   is_available: boolean;
@@ -50,6 +54,7 @@ export function MenuManagerClient({
 
   // Modal state
   const [editingProduct, setEditingProduct] = useState<MenuProduct | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<MenuProduct | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -116,10 +121,12 @@ export function MenuManagerClient({
     setIsNew(prod.is_new);
     setGroups(
       (prod.customization_groups ?? []).map((g) => ({
+        id: g.id,
         name: g.name,
         selection_type: g.selection_type,
         is_required: g.is_required,
         options: g.options.map((o) => ({
+          id: o.id,
           name: o.name,
           priceDeltaRupees: (o.price_delta_paise / 100).toFixed(2),
           is_default: o.is_default,
@@ -129,6 +136,7 @@ export function MenuManagerClient({
     );
     setAddons(
       (prod.addons ?? []).map((a) => ({
+        id: a.id,
         name: a.name,
         priceRupees: (a.price_paise / 100).toFixed(2),
         is_available: a.is_available,
@@ -175,20 +183,17 @@ export function MenuManagerClient({
     );
   };
 
-  const handleDelete = async (product: MenuProduct) => {
-    if (
-      !window.confirm(
-        `Delete "${product.name}"? Existing historical orders will retain their snapshots.`
-      )
-    ) {
-      return;
-    }
+  const confirmDelete = async (product: MenuProduct) => {
+    setError(null);
     const res = await fetch(`/api/admin/menu/${product.id}`, {
       method: "DELETE",
     });
-    if (res.ok) {
-      setProducts((prev) => prev.filter((p) => p.id !== product.id));
+    const data = await safeParseJson<{ error?: string }>(res);
+    if (!res.ok) {
+      setError(data?.error || "Unable to delete product.");
+      return;
     }
+    setProducts((prev) => prev.filter((p) => p.id !== product.id));
   };
 
   const handleSaveProduct = async (e: React.FormEvent) => {
@@ -210,6 +215,7 @@ export function MenuManagerClient({
         customization_groups: groups
           .filter((g) => g.name.trim() && g.options.length > 0)
           .map((g, gi) => ({
+            id: g.id,
             name: g.name.trim(),
             selection_type: g.selection_type,
             is_required: g.is_required,
@@ -220,6 +226,7 @@ export function MenuManagerClient({
             options: g.options
               .filter((o) => o.name.trim())
               .map((o, oi) => ({
+                id: o.id,
                 name: o.name.trim(),
                 price_delta_paise: Math.round(
                   Number(o.priceDeltaRupees || 0) * 100
@@ -232,6 +239,7 @@ export function MenuManagerClient({
         addons: addons
           .filter((a) => a.name.trim())
           .map((a, ai) => ({
+            id: a.id,
             name: a.name.trim(),
             price_paise: Math.max(0, Math.round(Number(a.priceRupees || 0) * 100)),
             is_available: a.is_available,
@@ -437,7 +445,7 @@ export function MenuManagerClient({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleDelete(prod)}
+                    onClick={() => setDeleteTarget(prod)}
                     className="inline-flex items-center p-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50"
                     aria-label={`Delete ${prod.name}`}
                   >
@@ -846,6 +854,21 @@ export function MenuManagerClient({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Delete "${deleteTarget?.name ?? "Dish"}"?`}
+        description="Existing historical orders will preserve their item names and price snapshots, but this dish will be removed from the menu."
+        confirmLabel="Delete Dish"
+        variant="danger"
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (!deleteTarget) return;
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          void confirmDelete(target);
+        }}
+      />
     </div>
   );
 }

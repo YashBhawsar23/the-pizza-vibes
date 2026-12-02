@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
+import {
+  checkDistributedRateLimit,
+  getClientIp,
+} from "@/lib/security/rate-limit";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import {
   getOrderByIdAndToken,
@@ -12,8 +15,14 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ orderId: string }> }
 ) {
+  const supabase = createServiceRoleClient();
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`get-order:${ip}`, 120, 60_000);
+  const rl = await checkDistributedRateLimit(
+    supabase,
+    `get-order:${ip}`,
+    120,
+    60_000
+  );
   if (!rl.allowed) {
     return NextResponse.json({ error: "Rate limit exceeded." }, { status: 429 });
   }
@@ -30,7 +39,6 @@ export async function GET(
       );
     }
 
-    const supabase = createServiceRoleClient();
     const [order, settings] = await Promise.all([
       getOrderByIdAndToken(supabase, orderId, token),
       getRestaurantSettings(supabase),

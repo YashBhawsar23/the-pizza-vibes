@@ -5,12 +5,46 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
-const ALLOWED_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/svg+xml",
-]);
+const ALLOWED_MIME_TO_EXT: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+};
+
+function detectImageMimeFromBytes(bytes: Uint8Array): string | null {
+  if (bytes.length < 12) return null;
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  // WebP: RIFF....WEBP
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
 
 export async function POST(request: Request) {
   const { errorResponse } = await requireAdminApi();
@@ -24,9 +58,9 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "No file uploaded." }, { status: 400 });
     }
 
-    if (!ALLOWED_TYPES.has(file.type)) {
+    if (!ALLOWED_MIME_TO_EXT[file.type]) {
       return NextResponse.json(
-        { error: "Only JPG, PNG, WebP, or SVG images are allowed." },
+        { error: "Only JPG, PNG, or WebP images are allowed." },
         { status: 400 }
       );
     }
@@ -38,15 +72,23 @@ export async function POST(request: Request) {
       );
     }
 
-    const ext = file.name.split(".").pop()?.toLowerCase() || "png";
-    const fileName = `uploads/${Date.now()}-${crypto.randomBytes(6).toString("hex")}.${ext}`;
     const bytes = new Uint8Array(await file.arrayBuffer());
+    const detectedMime = detectImageMimeFromBytes(bytes);
+    if (!detectedMime || detectedMime !== file.type) {
+      return NextResponse.json(
+        { error: "Invalid image file contents or mismatched file type." },
+        { status: 400 }
+      );
+    }
+
+    const ext = ALLOWED_MIME_TO_EXT[detectedMime];
+    const fileName = `uploads/${Date.now()}-${crypto.randomBytes(8).toString("hex")}.${ext}`;
 
     const supabase = createServiceRoleClient();
     const { error: uploadErr } = await supabase.storage
       .from("menu-assets")
       .upload(fileName, bytes, {
-        contentType: file.type,
+        contentType: detectedMime,
         upsert: false,
       });
 

@@ -43,6 +43,48 @@ export function formatBusinessTime(
 }
 
 /**
+ * Format UTC ISO timestamp into YYYY-MM-DD in business timezone.
+ */
+export function getBusinessDateKey(
+  isoString: string | Date,
+  timezone = "Asia/Kolkata"
+): string {
+  const date = typeof isoString === "string" ? new Date(isoString) : isoString;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+/**
+ * Compute UTC ISO start/end boundaries for YYYY-MM-DD dates in business timezone.
+ * Includes a safe +/- 14h buffer if non-IST timezone is used, or exact IST (+05:30) bounds.
+ */
+export function getBusinessUtcBounds(
+  startDate: string,
+  endDate: string,
+  timezone = "Asia/Kolkata"
+): { startIso: string; endIso: string } {
+  if (timezone === "Asia/Kolkata") {
+    const startUtc = new Date(`${startDate}T00:00:00.000+05:30`);
+    const endUtc = new Date(`${endDate}T23:59:59.999+05:30`);
+    return {
+      startIso: startUtc.toISOString(),
+      endIso: endUtc.toISOString(),
+    };
+  }
+  // Safe superset window for arbitrary timezones (exact filtering happens in caller)
+  const startUtc = new Date(new Date(`${startDate}T00:00:00.000Z`).getTime() - 14 * 3600_000);
+  const endUtc = new Date(new Date(`${endDate}T23:59:59.999Z`).getTime() + 14 * 3600_000);
+  return {
+    startIso: startUtc.toISOString(),
+    endIso: endUtc.toISOString(),
+  };
+}
+
+/**
  * Compute current HH:MM string and YYYY-MM-DD in business timezone.
  */
 export function getBusinessNowParts(timezone = "Asia/Kolkata"): {
@@ -126,7 +168,6 @@ export function calculateTaxBreakdown(
   let taxableAmountPaise = netAfterDiscount;
 
   if (taxInclusive) {
-    // Total is netAfterDiscount; extract GST component
     taxableAmountPaise = Math.round(
       (netAfterDiscount * 100) / (100 + gstPercentage)
     );
@@ -185,4 +226,17 @@ export function getElapsedMinutes(isoString: string | null | undefined): number 
   if (!isoString) return 0;
   const diffMs = Date.now() - new Date(isoString).getTime();
   return Math.max(0, Math.floor(diffMs / 60000));
+}
+
+/**
+ * Safely parse JSON response from fetch without crashing on HTML 502/504 errors.
+ */
+export async function safeParseJson<T = Record<string, unknown>>(
+  res: Response
+): Promise<T | null> {
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
 }

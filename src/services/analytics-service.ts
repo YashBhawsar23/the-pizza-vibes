@@ -1,6 +1,12 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { getBusinessNowParts } from "@/lib/utils";
+import {
+  getBusinessDateKey,
+  getBusinessNowParts,
+  getBusinessUtcBounds,
+} from "@/lib/utils";
 import type { OrderWithDetails } from "@/types/database";
+
+export { getBusinessDateKey };
 
 export interface AnalyticsSummary {
   grossSalesPaise: number;
@@ -49,22 +55,78 @@ export interface AnalyticsSummary {
   }>;
 }
 
-export function getBusinessDateKey(isoString: string, timezone = "Asia/Kolkata"): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(isoString));
-}
-
-export function getBusinessHour(isoString: string, timezone = "Asia/Kolkata"): number {
+export function getBusinessHour(
+  isoString: string,
+  timezone = "Asia/Kolkata"
+): number {
   const hourStr = new Intl.DateTimeFormat("en-GB", {
     timeZone: timezone,
     hour: "2-digit",
     hour12: false,
   }).format(new Date(isoString));
   return Number(hourStr) % 24;
+}
+
+async function fetchOrdersInRange(
+  supabase: SupabaseClient,
+  startIso: string,
+  endIso: string
+): Promise<OrderWithDetails[]> {
+  const pageSize = 1000;
+  let from = 0;
+  const collected: OrderWithDetails[] = [];
+
+  while (true) {
+    const query = supabase
+      .from("orders")
+      .select("*")
+      .gte("placed_at", startIso)
+      .lte("placed_at", endIso)
+      .order("placed_at", { ascending: true });
+
+    const paged =
+      typeof (query as { range?: unknown }).range === "function"
+        ? await (
+            query as unknown as {
+              range: (
+                s: number,
+                e: number
+              ) => Promise<{ data: OrderWithDetails[] | null; error: unknown }>;
+            }
+          ).range(from, from + pageSize - 1)
+        : await query;
+
+    if (paged.error) throw paged.error;
+    const rows = (paged.data ?? []) as OrderWithDetails[];
+    collected.push(...rows);
+
+    if (rows.length < pageSize || typeof (query as { range?: unknown }).range !== "function") {
+      break;
+    }
+    from += pageSize;
+  }
+
+  return collected;
+}
+
+async function fetchByOrderIdChunks<T>(
+  supabase: SupabaseClient,
+  table: string,
+  orderIds: string[]
+): Promise<T[]> {
+  if (orderIds.length === 0) return [];
+  const chunkSize = 200;
+  const results: T[] = [];
+  for (let i = 0; i < orderIds.length; i += chunkSize) {
+    const chunk = orderIds.slice(i, i + chunkSize);
+    const { data, error } = await supabase
+      .from(table)
+      .select("*")
+      .in("order_id", chunk);
+    if (error) throw error;
+    results.push(...((data ?? []) as T[]));
+  }
+  return results;
 }
 
 export async function computeAnalyticsReport(
@@ -79,27 +141,36 @@ export async function computeAnalyticsReport(
   const todayKey = getBusinessNowParts(timezone).dateKey;
   const startDate = params.startDate || todayKey;
   const endDate = params.endDate || todayKey;
+  const { startIso, endIso } = getBusinessUtcBounds(startDate, endDate, timezone);
 
-  // Query orders with items & products -> category mapping, plus feedback
-  const [ordersRes, itemsRes, productsRes, categoriesRes, feedbackRes] =
-    await Promise.all([
-      supabase
-        .from("orders")
-        .select("*")
-        .order("placed_at", { ascending: true }),
-      supabase.from("order_items").select("*"),
-      supabase.from("menu_products").select("id, category_id"),
-      supabase.from("menu_categories").select("id, name"),
-      supabase.from("customer_feedback").select("*"),
-    ]);
+  const [ordersInBounds, productsRes, categoriesRes] = await Promise.all([
+    fetchOrdersInRange(supabase, startIso, endIso),
+    supabase.from("menu_products").select("id, category_id"),
+    supabase.from("menu_categories").select("id, name"),
+  ]);
 
-  const allOrders = (ordersRes.data ?? []) as OrderWithDetails[];
-  const filteredOrders = allOrders.filter((o) => {
+  const filteredOrders = ordersInBounds.filter((o) => {
     const dk = getBusinessDateKey(o.placed_at, timezone);
     return dk >= startDate && dk <= endDate;
   });
 
-  const filteredOrderIds = new Set(filteredOrders.map((o) => o.id));
+  const filteredOrderIds = filteredOrders.map((o) => o.id);
+  const [itemsRows, feedbackRows] = await Promise.all([
+    fetchByOrderIdChunks<{
+      order_id: string;
+      product_id: string | null;
+      product_name_snapshot: string;
+      quantity: number;
+      line_total_paise: number;
+    }>(supabase, "order_items", filteredOrderIds),
+    fetchByOrderIdChunks<{
+      order_id: string;
+      food_rating: number;
+      service_rating: number;
+      overall_rating: number;
+    }>(supabase, "customer_feedback", filteredOrderIds),
+  ]);
+
   const categoryNameById = new Map<string, string>();
   for (const cat of categoriesRes.data ?? []) {
     categoryNameById.set(cat.id, cat.name);
@@ -212,7 +283,6 @@ export async function computeAnalyticsReport(
   const averageOrderValuePaise =
     nonCancelledCount > 0 ? Math.round(netSalesPaise / nonCancelledCount) : 0;
 
-  // Product & Category performance from non-cancelled filtered orders
   const nonCancelledOrderIds = new Set(
     filteredOrders
       .filter((o) => o.order_status !== "CANCELLED")
@@ -228,7 +298,7 @@ export async function computeAnalyticsReport(
     { categoryName: string; quantitySold: number; revenuePaise: number }
   >();
 
-  for (const item of itemsRes.data ?? []) {
+  for (const item of itemsRows) {
     if (!nonCancelledOrderIds.has(item.order_id)) continue;
     const categoryName =
       (item.product_id && categoryByProductId.get(item.product_id)) || "Menu";
@@ -253,10 +323,6 @@ export async function computeAnalyticsReport(
     categoryPerfMap.set(categoryName, existingCat);
   }
 
-  // Feedback averages within date range
-  const relevantFeedback = (feedbackRes.data ?? []).filter((f) =>
-    filteredOrderIds.has(f.order_id)
-  );
   const avg = (vals: number[]) =>
     vals.length > 0
       ? Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(2))
@@ -294,9 +360,9 @@ export async function computeAnalyticsReport(
     averageOrderValuePaise,
     averagePrepTimeMinutes:
       prepCount > 0 ? Math.round(totalPrepMinutes / prepCount) : 0,
-    averageFoodRating: avg(relevantFeedback.map((f) => f.food_rating)),
-    averageServiceRating: avg(relevantFeedback.map((f) => f.service_rating)),
-    averageOverallRating: avg(relevantFeedback.map((f) => f.overall_rating)),
+    averageFoodRating: avg(feedbackRows.map((f) => f.food_rating)),
+    averageServiceRating: avg(feedbackRows.map((f) => f.service_rating)),
+    averageOverallRating: avg(feedbackRows.map((f) => f.overall_rating)),
     dailySeries: Array.from(dailyMap.values()).sort((a, b) =>
       a.date.localeCompare(b.date)
     ),
@@ -310,7 +376,11 @@ export async function computeAnalyticsReport(
   };
 }
 
-export function buildReportCsv(summary: AnalyticsSummary, startDate: string, endDate: string): string {
+export function buildReportCsv(
+  summary: AnalyticsSummary,
+  startDate: string,
+  endDate: string
+): string {
   const toINR = (paise: number) => (paise / 100).toFixed(2);
   const lines: string[] = [
     `The Pizza Vibes - Sales Report (${startDate} to ${endDate})`,

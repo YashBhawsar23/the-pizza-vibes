@@ -4,9 +4,11 @@ import {
   CheckCircle2,
   ChefHat,
   Clock,
+  CreditCard,
   FileText,
   RefreshCw,
   Star,
+  Store,
   Utensils,
   Wifi,
   WifiOff,
@@ -16,6 +18,7 @@ import Link from "next/link";
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -26,7 +29,7 @@ import {
   PizzaVibesBrand,
 } from "@/components/shared/badges";
 import { createClient } from "@/lib/supabase/client";
-import { cn, formatBusinessTime, formatINR } from "@/lib/utils";
+import { cn, formatBusinessTime, formatINR, safeParseJson } from "@/lib/utils";
 import type { OrderStatus, OrderWithDetails } from "@/types/database";
 
 interface Props {
@@ -112,6 +115,18 @@ export function OrderTrackingClient({
   >("CONNECTING");
   const [syncing, setSyncing] = useState(false);
 
+  // Payment retry / switch state for unpaid UPI orders
+  const [retryBusy, setRetryBusy] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [sandboxGatewayOrderId, setSandboxGatewayOrderId] = useState<
+    string | null
+  >(null);
+
+  const orderStatusRef = useRef<OrderStatus>(order.order_status);
+  useEffect(() => {
+    orderStatusRef.current = order.order_status;
+  }, [order.order_status]);
+
   const refetchLatestOrder = useCallback(async () => {
     setSyncing(true);
     try {
@@ -120,8 +135,8 @@ export function OrderTrackingClient({
         { cache: "no-store" }
       );
       if (res.ok) {
-        const data = await res.json();
-        if (data.order) {
+        const data = await safeParseJson<{ order?: OrderWithDetails }>(res);
+        if (data?.order) {
           setOrder(data.order);
         }
       }
@@ -155,20 +170,12 @@ export function OrderTrackingClient({
 
     try {
       const supabase = createClient();
+      // Subscribe via unguessable Broadcast channel (no anonymous table SELECT needed)
       channel = supabase
-        .channel(`order-live-${accessToken}`)
-        .on(
-          "postgres_changes",
-          {
-            event: "*",
-            schema: "public",
-            table: "order_live_status",
-            filter: `public_access_token=eq.${accessToken}`,
-          },
-          () => {
-            void refetchLatestOrder();
-          }
-        )
+        .channel(`tracking:${accessToken}`)
+        .on("broadcast", { event: "order_updated" }, () => {
+          void refetchLatestOrder();
+        })
         .subscribe((status) => {
           if (status === "SUBSCRIBED") {
             setRealtimeState("LIVE");
@@ -181,12 +188,15 @@ export function OrderTrackingClient({
       queueMicrotask(() => setRealtimeState("RECONNECTING"));
     }
 
-    // Gentle safety sync every 25s in case WebSocket was silently dropped
     const intervalId = window.setInterval(() => {
-      if (navigator.onLine && order.order_status !== "COMPLETED" && order.order_status !== "CANCELLED") {
+      if (
+        navigator.onLine &&
+        orderStatusRef.current !== "COMPLETED" &&
+        orderStatusRef.current !== "CANCELLED"
+      ) {
         void refetchLatestOrder();
       }
-    }, 25000);
+    }, 20000);
 
     return () => {
       window.removeEventListener("online", handleOnline);
@@ -202,7 +212,134 @@ export function OrderTrackingClient({
         }
       }
     };
-  }, [accessToken, refetchLatestOrder, order.order_status]);
+  }, [accessToken, refetchLatestOrder]);
+
+  const handleRetryPayment = async (method: "UPI" | "COUNTER") => {
+    setRetryBusy(true);
+    setPaymentError(null);
+    try {
+      const res = await fetch(`/api/orders/${order.id}/retry-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accessToken, paymentMethod: method }),
+      });
+      const data = await safeParseJson<{
+        error?: string;
+        order?: OrderWithDetails;
+        gatewayOrder?: {
+          provider: string;
+          gatewayOrderId: string;
+          amountPaise: number;
+          currency: string;
+          keyId: string;
+        };
+      }>(res);
+
+      if (!res.ok || !data?.order) {
+        setPaymentError(data?.error || "Unable to update payment method.");
+        return;
+      }
+
+      setOrder(data.order);
+      if (method === "COUNTER" || !data.gatewayOrder) {
+        return;
+      }
+
+      if (data.gatewayOrder.provider === "razorpay-sandbox") {
+        setSandboxGatewayOrderId(data.gatewayOrder.gatewayOrderId);
+        return;
+      }
+
+      // Live Razorpay checkout
+      if (!window.Razorpay) {
+        await new Promise<void>((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = "https://checkout.razorpay.com/v1/checkout.js";
+          script.onload = () => resolve();
+          script.onerror = () =>
+            reject(new Error("Failed to load Razorpay SDK."));
+          document.body.appendChild(script);
+        });
+      }
+
+      const rzp = new window.Razorpay!({
+        key: data.gatewayOrder.keyId,
+        amount: data.gatewayOrder.amountPaise,
+        currency: data.gatewayOrder.currency,
+        name: restaurantName,
+        description: `Order ${order.order_number} (${order.table_number_snapshot})`,
+        order_id: data.gatewayOrder.gatewayOrderId,
+        prefill: { contact: order.customer_phone },
+        theme: { color: "#d9431a" },
+        handler: async (response: {
+          razorpay_order_id: string;
+          razorpay_payment_id: string;
+          razorpay_signature: string;
+        }) => {
+          const verifyRes = await fetch("/api/payments/verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              orderId: order.id,
+              accessToken,
+              gatewayOrderId: response.razorpay_order_id,
+              gatewayPaymentId: response.razorpay_payment_id,
+              gatewaySignature: response.razorpay_signature,
+            }),
+          });
+          const vData = await safeParseJson<{
+            error?: string;
+            order?: OrderWithDetails;
+          }>(verifyRes);
+          if (!verifyRes.ok) {
+            setPaymentError(vData?.error || "Payment verification failed.");
+            return;
+          }
+          if (vData?.order) setOrder(vData.order);
+        },
+      });
+      rzp.open();
+    } catch {
+      setPaymentError("Network error while retrying payment.");
+    } finally {
+      setRetryBusy(false);
+    }
+  };
+
+  const handleSandboxAuthorize = async (outcome: "SUCCESS" | "FAILED") => {
+    if (!sandboxGatewayOrderId) return;
+    setRetryBusy(true);
+    setPaymentError(null);
+    try {
+      const res = await fetch("/api/payments/sandbox-authorize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          orderId: order.id,
+          accessToken,
+          gatewayOrderId: sandboxGatewayOrderId,
+          outcome,
+        }),
+      });
+      const data = await safeParseJson<{
+        error?: string;
+        order?: OrderWithDetails;
+      }>(res);
+      setSandboxGatewayOrderId(null);
+      if (!res.ok) {
+        setPaymentError(data?.error || "Sandbox payment failed.");
+        return;
+      }
+      if (outcome === "FAILED") {
+        setPaymentError("Simulated UPI failure. You can retry or pay at counter.");
+        await refetchLatestOrder();
+        return;
+      }
+      if (data?.order) setOrder(data.order);
+    } finally {
+      setRetryBusy(false);
+    }
+  };
 
   const currentIdx = STATUS_INDEX[order.order_status];
 
@@ -213,6 +350,11 @@ export function OrderTrackingClient({
     if (status === "COMPLETED") return order.completed_at;
     return null;
   };
+
+  const showUpiRetryBanner =
+    order.payment_method === "UPI" &&
+    (order.payment_status === "PENDING" || order.payment_status === "FAILED") &&
+    order.order_status !== "CANCELLED";
 
   return (
     <div className="min-h-screen bg-[#fffbf5] pb-16">
@@ -266,6 +408,45 @@ export function OrderTrackingClient({
               <PaymentStatusBadge status={order.payment_status} />
             </div>
           </div>
+
+          {showUpiRetryBanner && (
+            <div className="bg-red-50 border border-red-200 rounded-2xl p-4 space-y-3">
+              <div>
+                <p className="font-bold text-sm text-red-900">
+                  UPI Payment Not Completed Yet
+                </p>
+                <p className="text-xs text-red-800 mt-0.5">
+                  Complete your UPI payment below or switch to Pay at Counter so
+                  our kitchen can confirm your order.
+                </p>
+              </div>
+              {paymentError && (
+                <p className="text-xs font-medium text-red-900 bg-white/80 rounded-lg p-2">
+                  {paymentError}
+                </p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={retryBusy}
+                  onClick={() => void handleRetryPayment("UPI")}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#d9431a] hover:bg-[#b83612] text-white text-xs font-bold disabled:opacity-50"
+                >
+                  <CreditCard className="h-3.5 w-3.5" />
+                  {retryBusy ? "Opening..." : "Retry UPI Payment"}
+                </button>
+                <button
+                  type="button"
+                  disabled={retryBusy}
+                  onClick={() => void handleRetryPayment("COUNTER")}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#e8ded1] text-[#1c1917] text-xs font-bold hover:bg-[#f5efe6] disabled:opacity-50"
+                >
+                  <Store className="h-3.5 w-3.5" />
+                  Switch to Pay at Counter
+                </button>
+              </div>
+            </div>
+          )}
 
           {order.order_status !== "COMPLETED" &&
             order.order_status !== "CANCELLED" && (
@@ -460,7 +641,10 @@ export function OrderTrackingClient({
           </h2>
           <div className="divide-y divide-[#f5efe6]">
             {order.items.map((item) => (
-              <div key={item.id} className="py-3 flex items-start justify-between gap-3">
+              <div
+                key={item.id}
+                className="py-3 flex items-start justify-between gap-3"
+              >
                 <div className="flex items-start gap-2.5">
                   <FoodTypeBadge type={item.food_type_snapshot} />
                   <div>
@@ -510,6 +694,56 @@ export function OrderTrackingClient({
           </div>
         </section>
       </main>
+
+      {sandboxGatewayOrderId && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden border border-[#e8ded1]">
+            <div className="bg-amber-50 border-b border-amber-200 px-5 py-3 flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-amber-900">
+                Sandbox / Test Payment Mode
+              </span>
+              <span className="text-[11px] font-mono text-amber-800">
+                {order.order_number}
+              </span>
+            </div>
+            <div className="p-5 space-y-4">
+              <h3 className="font-bold text-lg text-[#1c1917]">
+                Retry Test UPI Payment
+              </h3>
+              <div className="bg-[#f5efe6] rounded-2xl p-4 flex items-center justify-between">
+                <span className="text-sm font-medium text-[#6b5e54]">
+                  Payable Amount
+                </span>
+                <span className="text-xl font-bold font-mono text-[#1c1917]">
+                  {formatINR(order.total_paise)}
+                </span>
+              </div>
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={retryBusy}
+                  onClick={() => void handleSandboxAuthorize("SUCCESS")}
+                  className="w-full bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold py-3 px-4 rounded-xl"
+                >
+                  Complete Test UPI Payment (PAID)
+                </button>
+                <button
+                  type="button"
+                  disabled={retryBusy}
+                  onClick={() => void handleSandboxAuthorize("FAILED")}
+                  className="w-full bg-white border border-red-300 text-red-700 hover:bg-red-50 font-semibold py-2.5 px-4 rounded-xl text-sm"
+                >
+                  Simulate Payment Failure
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

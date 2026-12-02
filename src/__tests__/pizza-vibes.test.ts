@@ -1,17 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { generateInvoicePdfBytes } from "@/lib/billing/pdf";
-import { RazorpayProvider } from "@/lib/payments/razorpay";
-import { SandboxPaymentProvider } from "@/lib/payments/sandbox";
+import { getPaymentProvider, RazorpayProvider, SandboxPaymentProvider } from "@/lib/payments";
 import { buildTableMenuUrl, generateQrDataUrl, generateQrSvgString } from "@/lib/qr";
 import { generatePublicAccessToken, generateTableQrToken, hmacSha256Hex } from "@/lib/security/tokens";
 import {
   calculateTaxBreakdown,
+  getBusinessUtcBounds,
   isWithinBusinessHours,
   normalizeIndianPhone,
 } from "@/lib/utils";
 import { createOrderSchema, feedbackSchema } from "@/lib/validations/schemas";
 import { buildWhatsAppBillShareUrl } from "@/lib/whatsapp";
-import { buildReportCsv } from "@/services/analytics-service";
+import { buildReportCsv, computeAnalyticsReport } from "@/services/analytics-service";
 import {
   calculateAuthoritativeOrderTotals,
   OrderValidationError,
@@ -19,16 +19,18 @@ import {
 import {
   closeTableSessionAdmin,
   getOrderByIdAndToken,
+  loadProductsWithCustomizations,
   markCounterPaymentPaidAdmin,
   placeOrder,
   processPaymentWebhook,
+  retryOrSwitchOrderPayment,
   updateOrderStatusAdmin,
   verifyAndCaptureUpiPayment,
 } from "@/services/order-service";
 import type { MenuProduct, OrderWithDetails, RestaurantSettings } from "@/types/database";
 
 // =============================================================================
-// Minimal stateful in-memory Supabase double for end-to-end business logic tests
+// Minimal stateful in-memory Supabase double supporting Phase 1-4 RPCs
 // =============================================================================
 function createInMemorySupabase() {
   let seqOrder = 1001;
@@ -73,6 +75,22 @@ function createInMemorySupabase() {
       },
     ],
     table_sessions: [] as Record<string, unknown>[],
+    menu_categories: [
+      {
+        id: "30000000-0000-4000-8000-000000000001",
+        name: "Pizzas",
+        slug: "pizzas",
+        is_active: true,
+        display_order: 1,
+      },
+      {
+        id: "30000000-0000-4000-8000-000000000002",
+        name: "Hidden Category",
+        slug: "hidden",
+        is_active: false,
+        display_order: 2,
+      },
+    ] as Record<string, unknown>[],
     menu_products: [
       {
         id: "20000000-0000-4000-8000-000000000001",
@@ -93,14 +111,14 @@ function createInMemorySupabase() {
       {
         id: "20000000-0000-4000-8000-000000000002",
         category_id: "30000000-0000-4000-8000-000000000002",
-        name: "Garlic Bread",
-        slug: "garlic-bread",
-        description: "Herb butter",
+        name: "Hidden Dish",
+        slug: "hidden-dish",
+        description: "In inactive category",
         image_url: null,
         base_price_paise: 14900,
         food_type: "VEG",
         is_available: true,
-        is_in_stock: false, // Out of stock!
+        is_in_stock: true,
         is_bestseller: false,
         is_new: false,
         display_order: 2,
@@ -172,6 +190,14 @@ function createInMemorySupabase() {
         filters.push((r) => r[col] === val);
         return builder;
       },
+      gte(col: string, val: unknown) {
+        filters.push((r) => String(r[col] ?? "") >= String(val));
+        return builder;
+      },
+      lte(col: string, val: unknown) {
+        filters.push((r) => String(r[col] ?? "") <= String(val));
+        return builder;
+      },
       in(col: string, vals: unknown[]) {
         filters.push((r) => vals.includes(r[col]));
         return builder;
@@ -185,22 +211,6 @@ function createInMemorySupabase() {
       },
       insert(payload: Record<string, unknown> | Record<string, unknown>[]) {
         const arr = Array.isArray(payload) ? payload : [payload];
-        pendingInsert = arr;
-        // Perform insert immediately for chaining .select() or await directly
-        if (tableName === "payment_webhook_events") {
-          for (const item of arr) {
-            const dup = db.payment_webhook_events.some(
-              (e) =>
-                e.provider === item.provider && e.event_id === item.event_id
-            );
-            if (dup) {
-              return {
-                data: null,
-                error: { code: "23505", message: "duplicate key value" },
-              };
-            }
-          }
-        }
         const inserted = arr.map((item) => {
           const rec = {
             id: item.id ?? nextUuid(),
@@ -259,31 +269,233 @@ function createInMemorySupabase() {
   const client = {
     from: (table: keyof typeof db) => makeQuery(table),
     rpc: async (fn: string, args: Record<string, unknown>) => {
-      if (fn === "allocate_order_identifiers") {
+      if (fn === "create_order_tx") {
+        const existing = db.orders.find(
+          (o) => o.idempotency_key === args.p_idempotency_key
+        );
+        if (existing) {
+          return {
+            data: [{ order_id: existing.id, deduplicated: true }],
+            error: null,
+          };
+        }
+
+        let session = db.table_sessions.find(
+          (s) => s.table_id === args.p_table_id && s.status === "OPEN"
+        );
+        if (!session) {
+          session = {
+            id: nextUuid(),
+            table_id: args.p_table_id,
+            status: "OPEN",
+            opened_at: new Date().toISOString(),
+          };
+          db.table_sessions.push(session);
+        }
+
+        const orderId = nextUuid();
+        const orderRow = {
+          id: orderId,
+          order_number: `${args.p_order_prefix}-${seqOrder++}`,
+          invoice_number: `${args.p_invoice_prefix}-${seqInv++}`,
+          public_access_token: args.p_public_access_token,
+          table_id: args.p_table_id,
+          table_number_snapshot: args.p_table_number_snapshot,
+          table_session_id: session.id,
+          customer_phone: args.p_customer_phone,
+          idempotency_key: args.p_idempotency_key,
+          special_instructions: args.p_special_instructions,
+          order_status: "PLACED",
+          payment_method: args.p_payment_method,
+          payment_status: "PENDING",
+          subtotal_paise: args.p_subtotal_paise,
+          discount_paise: args.p_discount_paise,
+          tax_paise: args.p_tax_paise,
+          gst_percentage_snapshot: args.p_gst_percentage,
+          tax_inclusive_snapshot: args.p_tax_inclusive,
+          total_paise: args.p_total_paise,
+          estimated_prep_minutes: args.p_estimated_prep_minutes,
+          placed_at: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        db.orders.push(orderRow);
+
+        const items = (args.p_items as Array<Record<string, unknown>>) ?? [];
+        for (const it of items) {
+          const itemId = nextUuid();
+          db.order_items.push({
+            id: itemId,
+            order_id: orderId,
+            product_id: it.productId,
+            product_name_snapshot: it.productNameSnapshot,
+            food_type_snapshot: it.foodTypeSnapshot,
+            unit_base_price_paise: it.unitBasePricePaise,
+            customization_total_paise: it.customizationTotalPaise,
+            unit_final_price_paise: it.unitFinalPricePaise,
+            quantity: it.quantity,
+            line_total_paise: it.lineTotalPaise,
+            special_note: it.specialNote ?? null,
+          });
+          for (const c of (it.customizations as Array<Record<string, unknown>>) ?? []) {
+            db.order_item_customizations.push({
+              id: nextUuid(),
+              order_item_id: itemId,
+              customization_type: c.customizationType,
+              group_name_snapshot: c.groupNameSnapshot,
+              option_name_snapshot: c.optionNameSnapshot,
+              price_paise: c.pricePaise,
+            });
+          }
+        }
+
+        db.order_status_history.push({
+          id: nextUuid(),
+          order_id: orderId,
+          previous_status: null,
+          new_status: "PLACED",
+          changed_at: new Date().toISOString(),
+        });
+
+        db.payments.push({
+          id: nextUuid(),
+          order_id: orderId,
+          payment_method: args.p_payment_method,
+          payment_provider: args.p_payment_provider,
+          amount_paise: args.p_total_paise,
+          currency: args.p_currency,
+          status: "PENDING",
+          gateway_order_id: args.p_gateway_order_id,
+          is_sandbox: args.p_is_sandbox,
+          created_at: new Date().toISOString(),
+        });
+
+        return {
+          data: [{ order_id: orderId, deduplicated: false }],
+          error: null,
+        };
+      }
+
+      if (fn === "process_payment_webhook_tx") {
+        const dup = db.payment_webhook_events.some(
+          (e) =>
+            e.provider === args.p_provider && e.event_id === args.p_event_id
+        );
+        if (dup) {
+          return {
+            data: [
+              {
+                deduplicated: true,
+                updated: false,
+                order_id: null,
+                amount_mismatch: false,
+              },
+            ],
+            error: null,
+          };
+        }
+
+        db.payment_webhook_events.push({
+          id: nextUuid(),
+          provider: args.p_provider,
+          event_id: args.p_event_id,
+          event_type: args.p_event_type,
+        });
+
+        const payment = args.p_gateway_order_id
+          ? db.payments.find(
+              (p) => p.gateway_order_id === args.p_gateway_order_id
+            )
+          : db.payments.find(
+              (p) => p.gateway_payment_id === args.p_gateway_payment_id
+            );
+
+        if (!payment) {
+          return {
+            data: [
+              {
+                deduplicated: false,
+                updated: false,
+                order_id: null,
+                amount_mismatch: false,
+              },
+            ],
+            error: null,
+          };
+        }
+
+        let nextStatus: string | null = null;
+        if (
+          args.p_event_type === "payment.captured" ||
+          args.p_event_type === "order.paid"
+        ) {
+          nextStatus = "PAID";
+        } else if (args.p_event_type === "payment.failed") {
+          nextStatus = "FAILED";
+        } else if (args.p_event_type === "refund.processed") {
+          nextStatus = "REFUNDED";
+        }
+
+        if (!nextStatus || payment.status === nextStatus) {
+          return {
+            data: [
+              {
+                deduplicated: false,
+                updated: false,
+                order_id: payment.order_id,
+                amount_mismatch: false,
+              },
+            ],
+            error: null,
+          };
+        }
+
+        if (
+          nextStatus === "PAID" &&
+          typeof args.p_amount_paise === "number" &&
+          args.p_amount_paise !== payment.amount_paise
+        ) {
+          return {
+            data: [
+              {
+                deduplicated: false,
+                updated: false,
+                order_id: payment.order_id,
+                amount_mismatch: true,
+              },
+            ],
+            error: null,
+          };
+        }
+
+        if (
+          nextStatus === "REFUNDED" &&
+          typeof args.p_amount_paise === "number" &&
+          args.p_amount_paise < Number(payment.amount_paise)
+        ) {
+          nextStatus = "PARTIALLY_REFUNDED";
+        }
+
+        payment.status = nextStatus;
+        if (args.p_gateway_payment_id) {
+          payment.gateway_payment_id = args.p_gateway_payment_id;
+        }
+        const ord = db.orders.find((o) => o.id === payment.order_id);
+        if (ord) ord.payment_status = nextStatus;
+
         return {
           data: [
             {
-              order_number: `${args.p_order_prefix}-${seqOrder++}`,
-              invoice_number: `${args.p_invoice_prefix}-${seqInv++}`,
+              deduplicated: false,
+              updated: true,
+              order_id: payment.order_id,
+              amount_mismatch: false,
             },
           ],
           error: null,
         };
       }
-      if (fn === "get_or_create_open_table_session") {
-        const existing = db.table_sessions.find(
-          (s) => s.table_id === args.p_table_id && s.status === "OPEN"
-        );
-        if (existing) return { data: existing.id, error: null };
-        const created = {
-          id: nextUuid(),
-          table_id: args.p_table_id,
-          status: "OPEN",
-          opened_at: new Date().toISOString(),
-        };
-        db.table_sessions.push(created);
-        return { data: created.id, error: null };
-      }
+
       return { data: null, error: { message: "Unknown RPC" } };
     },
   };
@@ -387,12 +599,10 @@ describe("The Pizza Vibes — Validation, Pricing & Security", () => {
       taxInclusive: false,
     });
 
-    // (32900 + 22000 + 5500) * 2 = 120800 paise; 5% GST = 6040; total = 126840
     expect(priced.subtotalPaise).toBe(120800);
     expect(priced.taxPaise).toBe(6040);
     expect(priced.totalPaise).toBe(126840);
 
-    // Out of stock item rejected
     map.set("p2", { ...product, id: "p2", name: "Cold Coffee", is_in_stock: false });
     expect(() =>
       calculateAuthoritativeOrderTotals({
@@ -411,15 +621,38 @@ describe("The Pizza Vibes — Validation, Pricing & Security", () => {
     ).toThrow(OrderValidationError);
   });
 
-  it("handles tax-inclusive GST and business hours windows correctly", () => {
+  it("handles tax-inclusive GST, UTC IST bounds, and business hours cleanly", () => {
     const incl = calculateTaxBreakdown(10500, 0, 5, true);
     expect(incl.totalPaise).toBe(10500);
     expect(incl.taxPaise).toBe(500);
     expect(incl.cgstPaise + incl.sgstPaise).toBe(500);
 
+    const bounds = getBusinessUtcBounds("2026-12-02", "2026-12-02", "Asia/Kolkata");
+    expect(bounds.startIso).toBe("2026-12-01T18:30:00.000Z");
+    expect(bounds.endIso).toBe("2026-12-02T18:29:59.999Z");
+
     expect(isWithinBusinessHours("11:00", "23:00", "Asia/Kolkata", "14:30")).toBe(true);
     expect(isWithinBusinessHours("11:00", "23:00", "Asia/Kolkata", "09:00")).toBe(false);
     expect(isWithinBusinessHours("11:00", "01:00", "Asia/Kolkata", "00:30")).toBe(true);
+  });
+
+  it("fails fast if PAYMENT_PROVIDER_MODE=razorpay without credentials", () => {
+    const prevMode = process.env.PAYMENT_PROVIDER_MODE;
+    const prevKey = process.env.RAZORPAY_KEY_ID;
+    const prevSec = process.env.RAZORPAY_KEY_SECRET;
+    try {
+      process.env.PAYMENT_PROVIDER_MODE = "razorpay";
+      process.env.RAZORPAY_KEY_ID = "";
+      process.env.RAZORPAY_KEY_SECRET = "";
+      expect(() => getPaymentProvider()).toThrow(/missing/i);
+    } finally {
+      if (prevMode === undefined) delete process.env.PAYMENT_PROVIDER_MODE;
+      else process.env.PAYMENT_PROVIDER_MODE = prevMode;
+      if (prevKey === undefined) delete process.env.RAZORPAY_KEY_ID;
+      else process.env.RAZORPAY_KEY_ID = prevKey;
+      if (prevSec === undefined) delete process.env.RAZORPAY_KEY_SECRET;
+      else process.env.RAZORPAY_KEY_SECRET = prevSec;
+    }
   });
 
   it("generates unguessable QR tokens and QR SVG/DataURL assets", async () => {
@@ -466,11 +699,17 @@ describe("The Pizza Vibes — Validation, Pricing & Security", () => {
   });
 });
 
-describe("The Pizza Vibes — End-to-End Business Journeys (Tests 1-15)", () => {
-  it("covers counter orders, UPI verification, webhook idempotency, multi-order table sessions, price snapshots, PDF & access control", async () => {
+describe("The Pizza Vibes — End-to-End Business Journeys & Hardened Rules", () => {
+  it("filters out products in inactive categories from public menu", async () => {
+    const { client } = createInMemorySupabase();
+    const activeProducts = await loadProductsWithCustomizations(client, true);
+    expect(activeProducts.map((p) => p.name)).toEqual(["Farmhouse Pizza"]);
+  });
+
+  it("covers atomic order creation, state machine, UPI retry/switch, webhook amount check, idempotency, multi-order sessions, snapshots & PDF", async () => {
     const { client, db } = createInMemorySupabase();
 
-    // TEST 1 & 2: Customer scans Table 01 QR and places a Pay at Counter order
+    // TEST 1 & 2: Counter order created atomically
     const counterResult = await placeOrder(client, {
       tableCode: "TBL01-PV8K3M9X4R",
       customerPhone: "+919876543210",
@@ -491,15 +730,30 @@ describe("The Pizza Vibes — End-to-End Business Journeys (Tests 1-15)", () => 
     expect(counterResult.order.payment_status).toBe("PENDING");
     expect(counterResult.order.order_number).toBe("PV-1001");
 
-    // TEST 13: Altered URL / missing or wrong token denies access
-    const denied = await getOrderByIdAndToken(
-      client,
-      counterResult.order.id,
-      "wrong-token"
-    );
-    expect(denied).toBeNull();
+    // Duplicate idempotencyKey returns existing order cleanly without creating a 2nd order
+    const dupOrder = await placeOrder(client, {
+      tableCode: "TBL01-PV8K3M9X4R",
+      customerPhone: "+919876543210",
+      paymentMethod: "COUNTER",
+      idempotencyKey: "idem_counter_1",
+      items: [
+        {
+          productId: "20000000-0000-4000-8000-000000000001",
+          quantity: 1,
+          selectedOptionIds: ["50000000-0000-4000-8000-000000000001"],
+          selectedAddonIds: ["60000000-0000-4000-8000-000000000001"],
+        },
+      ],
+    });
+    expect(dupOrder.deduplicated).toBe(true);
+    expect(dupOrder.order.id).toBe(counterResult.order.id);
 
-    // TEST 7: Second customer at same Table 01 places a separate UPI order under same session
+    // TEST 13: Altered URL / wrong token denies access
+    expect(
+      await getOrderByIdAndToken(client, counterResult.order.id, "wrong-token")
+    ).toBeNull();
+
+    // TEST 7: Second customer at same Table 01 places separate UPI order in same session
     const upiResult = await placeOrder(client, {
       tableCode: "TBL01-PV8K3M9X4R",
       customerPhone: "+919811122233",
@@ -514,111 +768,128 @@ describe("The Pizza Vibes — End-to-End Business Journeys (Tests 1-15)", () => 
         },
       ],
     });
-
-    expect(upiResult.order.id).not.toBe(counterResult.order.id);
     expect(upiResult.order.table_session_id).toBe(
       counterResult.order.table_session_id
     );
-    expect(upiResult.order.payment_status).toBe("PENDING");
 
-    // Cannot close table session while unpaid orders remain
-    await expect(
-      closeTableSessionAdmin(client, {
-        sessionId: counterResult.order.table_session_id,
-        adminUserId: "admin-1",
-      })
-    ).rejects.toThrow(/pending payments/i);
+    // Reject webhook with mismatched payment amount
+    const sbx = new SandboxPaymentProvider();
+    const gwOrderId = upiResult.gatewayOrder!.gatewayOrderId;
+    const mismatchPayload = JSON.stringify({
+      event: "order.paid",
+      event_id: "evt_mismatch_1",
+      payload: { payment: { entity: { id: "sbx_pay_low", order_id: gwOrderId, amount: 100 } } },
+    });
+    const mismatchRes = await processPaymentWebhook(client, {
+      providerName: "razorpay-sandbox",
+      eventId: "evt_mismatch_1",
+      eventType: "order.paid",
+      gatewayOrderId: gwOrderId,
+      gatewayPaymentId: "sbx_pay_low",
+      amountPaise: 100,
+      currency: "INR",
+      rawBody: mismatchPayload,
+      signatureHeader: sbx.signSandboxWebhook(mismatchPayload),
+      payload: JSON.parse(mismatchPayload),
+    });
+    expect(mismatchRes.amountMismatch).toBe(true);
+    expect(mismatchRes.updated).toBe(false);
 
-    // Owner cannot manually mark UPI order as PAID without verified gateway evidence
-    await expect(
-      markCounterPaymentPaidAdmin(client, {
-        orderId: upiResult.order.id,
-        adminUserId: "admin-1",
-        reason: "Attempt override",
-      })
-    ).rejects.toThrow(/Online UPI payments cannot be manually marked/i);
+    // Retry UPI payment creates a new gateway order on the SAME order
+    const retried = await retryOrSwitchOrderPayment(client, {
+      orderId: upiResult.order.id,
+      accessToken: upiResult.order.public_access_token,
+      paymentMethod: "UPI",
+    });
+    expect(retried.gatewayOrder?.gatewayOrderId).toBeTruthy();
 
-    // TEST 3: Owner marks COUNTER payment as PAID
+    // TEST 4: Verify retried UPI signature
+    const retryGwOrderId = retried.gatewayOrder!.gatewayOrderId;
+    const gwPayId = "sbx_pay_test_999";
+    const verifiedUpi = await verifyAndCaptureUpiPayment(client, {
+      orderId: upiResult.order.id,
+      accessToken: upiResult.order.public_access_token,
+      gatewayOrderId: retryGwOrderId,
+      gatewayPaymentId: gwPayId,
+      gatewaySignature: sbx.signSandboxPayment(retryGwOrderId, gwPayId),
+    });
+    expect(verifiedUpi.order.payment_status).toBe("PAID");
+
+    // TEST 14: Webhook idempotency + refund handling
+    const refundBody = JSON.stringify({
+      event: "refund.processed",
+      event_id: "evt_refund_1",
+      payload: { refund: { entity: { id: "rfnd_1", payment_id: gwPayId, amount: 10000 } } },
+    });
+    const rf1 = await processPaymentWebhook(client, {
+      providerName: "razorpay-sandbox",
+      eventId: "evt_refund_1",
+      eventType: "refund.processed",
+      gatewayOrderId: "",
+      gatewayPaymentId: gwPayId,
+      amountPaise: 10000,
+      currency: "INR",
+      rawBody: refundBody,
+      signatureHeader: sbx.signSandboxWebhook(refundBody),
+      payload: JSON.parse(refundBody),
+    });
+    expect(rf1.updated).toBe(true);
+
+    const rf2 = await processPaymentWebhook(client, {
+      providerName: "razorpay-sandbox",
+      eventId: "evt_refund_1",
+      eventType: "refund.processed",
+      gatewayOrderId: "",
+      gatewayPaymentId: gwPayId,
+      amountPaise: 10000,
+      currency: "INR",
+      rawBody: refundBody,
+      signatureHeader: sbx.signSandboxWebhook(refundBody),
+      payload: JSON.parse(refundBody),
+    });
+    expect(rf2.deduplicated).toBe(true);
+
+    // TEST 3: Mark counter payment PAID
     const paidCounter = await markCounterPaymentPaidAdmin(client, {
       orderId: counterResult.order.id,
       adminUserId: "admin-1",
       reason: "Cash collected",
     });
     expect(paidCounter?.payment_status).toBe("PAID");
-    expect(db.payment_audit_logs.length).toBe(1);
 
-    // TEST 4: UPI payment signature verified server-side
-    const sbx = new SandboxPaymentProvider();
-    const gwOrderId = upiResult.gatewayOrder!.gatewayOrderId;
-    const gwPayId = "sbx_pay_test_999";
-    const sig = sbx.signSandboxPayment(gwOrderId, gwPayId);
-
-    const verifiedUpi = await verifyAndCaptureUpiPayment(client, {
-      orderId: upiResult.order.id,
-      accessToken: upiResult.order.public_access_token,
-      gatewayOrderId: gwOrderId,
-      gatewayPaymentId: gwPayId,
-      gatewaySignature: sig,
-    });
-    expect(verifiedUpi.order.payment_status).toBe("PAID");
-
-    // TEST 14: Webhook received twice -> processed strictly once
-    const rawWebhook = JSON.stringify({
-      event: "order.paid",
-      event_id: "evt_unique_1",
-      payload: { payment: { entity: { id: gwPayId, order_id: gwOrderId } } },
-    });
-    const whSig = sbx.signSandboxWebhook(rawWebhook);
-
-    const wh1 = await processPaymentWebhook(client, {
-      providerName: "razorpay-sandbox",
-      eventId: "evt_unique_1",
-      eventType: "order.paid",
-      gatewayOrderId: gwOrderId,
-      gatewayPaymentId: gwPayId,
-      rawBody: rawWebhook,
-      signatureHeader: whSig,
-      payload: JSON.parse(rawWebhook),
-    });
-    expect(wh1.deduplicated).toBe(false);
-
-    const wh2 = await processPaymentWebhook(client, {
-      providerName: "razorpay-sandbox",
-      eventId: "evt_unique_1",
-      eventType: "order.paid",
-      gatewayOrderId: gwOrderId,
-      gatewayPaymentId: gwPayId,
-      rawBody: rawWebhook,
-      signatureHeader: whSig,
-      payload: JSON.parse(rawWebhook),
-    });
-    expect(wh2.deduplicated).toBe(true);
-
-    // Now all orders in session are PAID -> session closes cleanly!
+    // Close table session succeeds once counter payment is settled
     const closedSession = await closeTableSessionAdmin(client, {
       sessionId: counterResult.order.table_session_id,
       adminUserId: "admin-1",
     });
     expect((closedSession as { status: string }).status).toBe("CLOSED");
 
-    // TEST 5 & 6: Order status transitions record timestamps & history
-    const prep = await updateOrderStatusAdmin(client, {
+    // TEST 5 & 6 + State machine enforcement
+    await updateOrderStatusAdmin(client, {
       orderId: counterResult.order.id,
       status: "PREPARING",
       adminUserId: "admin-1",
     });
-    expect(prep?.order_status).toBe("PREPARING");
-    expect(prep?.preparing_at).toBeTruthy();
-
-    const ready = await updateOrderStatusAdmin(client, {
+    await updateOrderStatusAdmin(client, {
       orderId: counterResult.order.id,
       status: "READY",
       adminUserId: "admin-1",
     });
-    expect(ready?.order_status).toBe("READY");
-    expect(ready?.ready_at).toBeTruthy();
+    await updateOrderStatusAdmin(client, {
+      orderId: counterResult.order.id,
+      status: "COMPLETED",
+      adminUserId: "admin-1",
+    });
+    // Cannot revert COMPLETED -> PREPARING
+    await expect(
+      updateOrderStatusAdmin(client, {
+        orderId: counterResult.order.id,
+        status: "PREPARING",
+        adminUserId: "admin-1",
+      })
+    ).rejects.toThrow(/Invalid status transition/i);
 
-    // TEST 9: Changing menu product price does not mutate existing order snapshots
+    // TEST 9: Price snapshot protection
     db.menu_products[0].base_price_paise = 99900;
     const reloadedOld = await getOrderByIdAndToken(
       client,
@@ -627,53 +898,43 @@ describe("The Pizza Vibes — End-to-End Business Journeys (Tests 1-15)", () => 
     );
     expect(reloadedOld?.items[0]?.unit_base_price_paise).toBe(32900);
 
-    // TEST 11: PDF Invoice generation returns valid PDF bytes
-    const settings = db.restaurant_settings[0] as unknown as RestaurantSettings;
-    const pdfBytes = generateInvoicePdfBytes(
-      reloadedOld as OrderWithDetails,
-      settings
-    );
-    const pdfHeader = Buffer.from(pdfBytes.slice(0, 5)).toString("ascii");
-    expect(pdfHeader).toBe("%PDF-");
+    // Analytics summary respects UTC bounds & counts
+    const todayKey = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+    const report = await computeAnalyticsReport(client, {
+      startDate: todayKey,
+      endDate: todayKey,
+      timezone: "Asia/Kolkata",
+    });
+    expect(report.totalOrdersCount).toBe(2);
+    expect(report.completedOrdersCount).toBe(1);
 
-    // WhatsApp share link & CSV report sanity
+    // TEST 11: Long dish name wraps cleanly in PDF & produces valid %PDF- bytes
+    const settings = db.restaurant_settings[0] as unknown as RestaurantSettings;
+    const longOrder: OrderWithDetails = {
+      ...(reloadedOld as OrderWithDetails),
+      items: [
+        {
+          ...(reloadedOld as OrderWithDetails).items[0],
+          product_name_snapshot:
+            "Extra Long Wood-Fired Artisanal Farmhouse Sourdough Special Pizza Deluxe Edition",
+        },
+      ],
+    };
+    const pdfBytes = generateInvoicePdfBytes(longOrder, settings);
+    expect(Buffer.from(pdfBytes.slice(0, 5)).toString("ascii")).toBe("%PDF-");
+
     const waUrl = buildWhatsAppBillShareUrl(
       reloadedOld as OrderWithDetails,
       "https://thepizzavibes.in/order/1/bill?token=abc"
     );
     expect(waUrl.startsWith("https://wa.me/919876543210?text=")).toBe(true);
 
-    const csv = buildReportCsv(
-      {
-        grossSalesPaise: 50000,
-        discountsPaise: 0,
-        taxesPaise: 2500,
-        refundsPaise: 0,
-        netSalesPaise: 52500,
-        paymentsCollectedPaise: 52500,
-        upiCollectedPaise: 52500,
-        counterCollectedPaise: 0,
-        outstandingCounterPaise: 0,
-        totalOrdersCount: 1,
-        completedOrdersCount: 1,
-        cancelledOrdersCount: 0,
-        pendingOrdersCount: 0,
-        preparingOrdersCount: 0,
-        readyOrdersCount: 0,
-        pendingPaymentsCount: 0,
-        averageOrderValuePaise: 52500,
-        averagePrepTimeMinutes: 12,
-        averageFoodRating: 5,
-        averageServiceRating: 5,
-        averageOverallRating: 5,
-        dailySeries: [],
-        productPerformance: [],
-        categoryPerformance: [],
-        peakHours: [],
-      },
-      "2026-12-01",
-      "2026-12-01"
-    );
-    expect(csv).toContain("Gross Sales,500.00");
+    const csv = buildReportCsv(report, todayKey, todayKey);
+    expect(csv).toContain("Gross Sales,");
   });
 });

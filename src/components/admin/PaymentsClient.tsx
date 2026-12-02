@@ -3,7 +3,12 @@
 import { CheckCircle2, RefreshCw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { PaymentStatusBadge } from "@/components/shared/badges";
-import { formatBusinessTime, formatINR } from "@/lib/utils";
+import {
+  formatBusinessTime,
+  formatINR,
+  getBusinessDateKey,
+  safeParseJson,
+} from "@/lib/utils";
 import type { PaymentMethod, PaymentStatus } from "@/types/database";
 
 export interface HydratedPaymentRow {
@@ -60,9 +65,14 @@ export function PaymentsClient({
   const reload = async () => {
     const res = await fetch("/api/admin/payments", { cache: "no-store" });
     if (res.ok) {
-      const data = await res.json();
-      setPayments(data.payments ?? []);
-      setAuditLogs(data.auditLogs ?? []);
+      const data = await safeParseJson<{
+        payments?: HydratedPaymentRow[];
+        auditLogs?: PaymentAuditRow[];
+      }>(res);
+      if (data) {
+        setPayments(data.payments ?? []);
+        setAuditLogs(data.auditLogs ?? []);
+      }
     }
   };
 
@@ -72,13 +82,9 @@ export function PaymentsClient({
       if (methodFilter !== "ALL" && p.payment_method !== methodFilter)
         return false;
       if (dateFilter) {
-        const dk = new Intl.DateTimeFormat("en-CA", {
-          timeZone: timezone,
-          year: "numeric",
-          month: "2-digit",
-          day: "2-digit",
-        }).format(new Date(p.created_at));
-        if (dk !== dateFilter) return false;
+        if (getBusinessDateKey(p.created_at, timezone) !== dateFilter) {
+          return false;
+        }
       }
       return true;
     });
@@ -95,9 +101,9 @@ export function PaymentsClient({
           reason: "Counter payment verified & marked paid from Payments module",
         }),
       });
-      const data = await res.json();
+      const data = await safeParseJson<{ error?: string }>(res);
       if (!res.ok) {
-        setError(data.error || "Could not mark payment as paid.");
+        setError(data?.error || "Could not mark payment as paid.");
         return;
       }
       await reload();

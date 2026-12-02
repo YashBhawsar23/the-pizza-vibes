@@ -2,7 +2,8 @@
 
 import { ArrowDown, ArrowUp, Edit3, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { cn } from "@/lib/utils";
+import { ConfirmModal } from "@/components/shared/ConfirmModal";
+import { cn, safeParseJson } from "@/lib/utils";
 import type { MenuCategory } from "@/types/database";
 
 export function CategoriesClient({
@@ -17,6 +18,7 @@ export function CategoriesClient({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<MenuCategory | null>(null);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,41 +68,52 @@ export function CategoriesClient({
   const moveCategory = async (index: number, dir: -1 | 1) => {
     const target = index + dir;
     if (target < 0 || target >= categories.length) return;
+    setError(null);
+    const prevOrder = categories;
     const reordered = [...categories];
     const [moved] = reordered.splice(index, 1);
     reordered.splice(target, 0, moved);
     setCategories(reordered);
 
-    await fetch("/api/admin/categories/reorder", {
+    const res = await fetch("/api/admin/categories/reorder", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ orderedIds: reordered.map((c) => c.id) }),
     });
+    if (!res.ok) {
+      setCategories(prevOrder);
+      const data = await safeParseJson<{ error?: string }>(res);
+      setError(data?.error || "Could not reorder categories.");
+    }
   };
 
   const toggleActive = async (cat: MenuCategory) => {
+    setError(null);
     const res = await fetch(`/api/admin/categories/${cat.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ is_active: !cat.is_active }),
     });
-    const data = await res.json();
-    if (res.ok) {
-      setCategories((prev) =>
-        prev.map((c) => (c.id === cat.id ? data.category : c))
-      );
+    const data = await safeParseJson<{
+      error?: string;
+      category?: MenuCategory;
+    }>(res);
+    if (!res.ok || !data?.category) {
+      setError(data?.error || "Could not update category visibility.");
+      return;
     }
+    const updated = data.category;
+    setCategories((prev) => prev.map((c) => (c.id === cat.id ? updated : c)));
   };
 
-  const handleDelete = async (cat: MenuCategory) => {
-    if (!window.confirm(`Delete category "${cat.name}"?`)) return;
+  const confirmDelete = async (cat: MenuCategory) => {
     setError(null);
     const res = await fetch(`/api/admin/categories/${cat.id}`, {
       method: "DELETE",
     });
-    const data = await res.json();
+    const data = await safeParseJson<{ error?: string }>(res);
     if (!res.ok) {
-      setError(data.error || "Unable to delete category.");
+      setError(data?.error || "Unable to delete category.");
       return;
     }
     setCategories((prev) => prev.filter((c) => c.id !== cat.id));
@@ -245,7 +258,7 @@ export function CategoriesClient({
               </button>
               <button
                 type="button"
-                onClick={() => void handleDelete(cat)}
+                onClick={() => setDeleteTarget(cat)}
                 className="p-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50"
                 title="Delete category"
               >
@@ -255,6 +268,21 @@ export function CategoriesClient({
           </div>
         ))}
       </div>
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Delete Category "${deleteTarget?.name ?? ""}"?`}
+        description="Categories that still contain menu products cannot be deleted until their dishes are moved or removed."
+        confirmLabel="Delete Category"
+        variant="danger"
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (!deleteTarget) return;
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          void confirmDelete(target);
+        }}
+      />
     </div>
   );
 }

@@ -3,10 +3,9 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
 import { getBusinessNowParts } from "@/lib/utils";
 import { computeAnalyticsReport } from "@/services/analytics-service";
 import {
-  getOrderWithDetailsById,
   getRestaurantSettings,
+  hydrateOrdersList,
 } from "@/services/order-service";
-import type { OrderWithDetails } from "@/types/database";
 
 export const dynamic = "force-dynamic";
 
@@ -24,18 +23,15 @@ export default async function AdminDashboardPage() {
     }),
     supabase
       .from("orders")
-      .select("id")
+      .select("*")
       .order("placed_at", { ascending: false })
       .limit(8),
   ]);
 
-  const recentOrders = (
-    await Promise.all(
-      (recentRowsRes.data ?? []).map((r) =>
-        getOrderWithDetailsById(supabase, r.id)
-      )
-    )
-  ).filter((o): o is OrderWithDetails => o !== null);
+  const recentOrders = await hydrateOrdersList(
+    supabase,
+    recentRowsRes.data ?? []
+  );
 
   return (
     <DashboardClient

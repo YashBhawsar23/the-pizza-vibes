@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
+import {
+  checkDistributedRateLimit,
+  getClientIp,
+} from "@/lib/security/rate-limit";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { feedbackSchema } from "@/lib/validations/schemas";
 import { getOrderByIdAndToken } from "@/services/order-service";
@@ -10,8 +13,14 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ orderId: string }> }
 ) {
+  const supabase = createServiceRoleClient();
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`feedback:${ip}`, 15, 60_000);
+  const rl = await checkDistributedRateLimit(
+    supabase,
+    `feedback:${ip}`,
+    15,
+    60_000
+  );
   if (!rl.allowed) {
     return NextResponse.json({ error: "Rate limit exceeded." }, { status: 429 });
   }
@@ -27,7 +36,6 @@ export async function POST(
       );
     }
 
-    const supabase = createServiceRoleClient();
     const order = await getOrderByIdAndToken(
       supabase,
       orderId,

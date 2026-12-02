@@ -7,17 +7,31 @@ import type {
   VerifyPaymentSignatureInput,
 } from "./types";
 
+// Ephemeral per-process fallback used ONLY in non-production local dev/tests
+// when PAYMENT_SANDBOX_SECRET is not set. Production strictly requires the env var.
+let ephemeralDevSecret: string | null = null;
+
 function getSandboxSecret(): string {
-  return (
-    process.env.PAYMENT_SANDBOX_SECRET ||
-    "dev-sandbox-secret-change-in-production-pizza-vibes"
-  );
+  const configured = process.env.PAYMENT_SANDBOX_SECRET?.trim();
+  if (configured && configured.length >= 16) {
+    return configured;
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "PAYMENT_SANDBOX_SECRET (min 16 characters) must be configured when sandbox payment mode is active in production."
+    );
+  }
+
+  if (!ephemeralDevSecret) {
+    ephemeralDevSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return ephemeralDevSecret;
 }
 
 /**
- * Clearly-labelled Sandbox / Test Payment Provider used when live Razorpay
- * credentials are not yet configured. Still performs real server-side HMAC
- * signature verification so security & idempotency flows are identical.
+ * Clearly-labelled Sandbox / Test Payment Provider used before live Razorpay
+ * credentials are configured. Performs real server-side HMAC signature checks.
  */
 export class SandboxPaymentProvider implements PaymentProvider {
   providerName(): string {
@@ -31,6 +45,8 @@ export class SandboxPaymentProvider implements PaymentProvider {
   async createGatewayOrder(
     input: CreateGatewayOrderInput
   ): Promise<CreateGatewayOrderOutput> {
+    // Validate secret availability upfront before creating a sandbox order
+    getSandboxSecret();
     const gatewayOrderId = `sbx_order_${crypto.randomBytes(8).toString("hex")}`;
     return {
       provider: this.providerName(),
